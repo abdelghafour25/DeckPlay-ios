@@ -1,0 +1,28 @@
+name: DeckPlay
+options:
+  bundleIdPrefix: com.personal
+packages:
+  MobileVLCKit:
+    url: https://github.com/showbie/MobileVLCKit-SPM
+    from: 3.7.3
+targets:
+  DeckPlay:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Sources
+    dependencies:
+      - package: MobileVLCKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.personal.deckplay
+        SWIFT_VERSION: "5.0"
+        INFOPLIST_FILE: Sources/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGNING_ALLOWED: NO
+        STRIP_INSTALLED_PRODUCT: NO
+        ENABLE_BITCODE: NO
+        TARGETED_DEVICE_FAMILY: "1"
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
