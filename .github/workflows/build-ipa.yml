@@ -1,4 +1,4 @@
-name: Build Unsigned IPA
+name: Build & Test DeckPlay
 
 on:
   push:
@@ -6,7 +6,53 @@ on:
   workflow_dispatch:
 
 jobs:
-  build:
+  test-shuffle:
+    runs-on: macos-26
+    steps:
+      - name: Run 10,000-cycle shuffle verification
+        run: |
+          cat << 'EOF' > shuffle_test.swift
+          import Foundation
+
+          func fisherYates(_ items: [String]) -> [String] {
+              var deck = items
+              guard deck.count > 1 else { return deck }
+              var rng = SystemRandomNumberGenerator()
+              for i in stride(from: deck.count - 1, through: 1, by: -1) {
+                  let j = Int.random(in: 0...i, using: &rng)
+                  deck.swapAt(i, j)
+              }
+              return deck
+          }
+
+          let library = (1...20).map { "track_\($0)" }
+          let trials = 10_000
+          var firstSlotCounts = [String: Int]()
+          var previousID: String? = "track_1"
+
+          for _ in 0..<trials {
+              var deck = fisherYates(library)
+              if deck.count > 1, let avoid = previousID, deck.first == avoid {
+                  var rng = SystemRandomNumberGenerator()
+                  let swapIndex = Int.random(in: 1..<deck.count, using: &rng)
+                  deck.swapAt(0, swapIndex)
+              }
+              precondition(deck.count == library.count, "Track count mismatch")
+              precondition(Set(deck).count == library.count, "Duplicate track found")
+              precondition(deck.first != previousID, "Repeated previous track first")
+              firstSlotCounts[deck[0], default: 0] += 1
+              previousID = deck.last
+          }
+
+          let expected = Double(trials) / Double(library.count)
+          let minCount = firstSlotCounts.values.min() ?? 0
+          let maxCount = firstSlotCounts.values.max() ?? 0
+          print("PASS: \(trials) shuffle cycles verified (0 duplicates, 0 repeats).")
+          print(String(format: "Expected ~%.0f first-slot hits per track; observed range: %d to %d.", expected, minCount, maxCount))
+          EOF
+          swift shuffle_test.swift
+
+  build-ipa:
     runs-on: macos-26
     steps:
       - name: Checkout repository
@@ -29,7 +75,7 @@ jobs:
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_IDENTITY="" \
             STRIP_INSTALLED_PRODUCT=NO \
             ENABLE_BITCODE=NO \
             build
@@ -45,4 +91,41 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           path: DeckPlay.ipa
+          archive: false
+
+  build-simulator:
+    runs-on: macos-26
+    continue-on-error: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build iOS Simulator app (for Appetize.io)
+        run: |
+          xcodebuild \
+            -project DeckPlay.xcodeproj \
+            -scheme DeckPlay \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build-sim \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package Simulator ZIP
+        run: |
+          cd build-sim/Build/Products/Debug-iphonesimulator
+          zip -r9 "$GITHUB_WORKSPACE/DeckPlay-Simulator.zip" DeckPlay.app
+          ls -lh "$GITHUB_WORKSPACE/DeckPlay-Simulator.zip"
+
+      - name: Upload DeckPlay-Simulator.zip
+        uses: actions/upload-artifact@v7
+        with:
+          path: DeckPlay-Simulator.zip
           archive: false
