@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 import Combine
 import AVFoundation
+import CoreMedia
 import MediaPlayer
 import MobileVLCKit
 
@@ -28,6 +29,13 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
     private var didAdvanceForCurrentTrack = false
     private var lastPlayedID: String?
     private let stateKey = "deckplay_deck_state_v1"
+
+    private var durationMap: [String: Double] = [:]
+    private var lastReportedDuration: Double = -1
+    private var lastReportedTime: Double = 0
+    private var lastReportedDate: Date = Date()
+    private var lastReportedPlaying: Bool = false
+    private var lastReportedTrackID: String?
 
     private var trackMap: [String: Track] {
         Dictionary(uniqueKeysWithValues: tracks.map { ($0.id, $0) })
@@ -115,6 +123,10 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
     private func updateNowPlayingInfo() {
         guard let track = currentTrack else {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            lastReportedTrackID = nil
+            lastReportedDuration = -1
+            lastReportedTime = 0
+            lastReportedPlaying = false
             return
         }
 
@@ -122,15 +134,24 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
             MPMediaItemPropertyTitle: track.title,
             MPMediaItemPropertyArtist: track.artist,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
-            MPMediaItemPropertyPlaybackDuration: max(duration, 0),
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0
         ]
+
+        // Only send duration once known so iOS updates the timer immediately instead of sticking on --:--
+        if duration > 0 {
+            info[MPMediaItemPropertyPlaybackDuration] = duration
+        }
 
         if let artwork = artworkMap[track.id] {
             info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: artwork.size) { _ in artwork }
         }
 
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        lastReportedTrackID = track.id
+        lastReportedDuration = duration
+        lastReportedTime = currentTime
+        lastReportedDate = Date()
+        lastReportedPlaying = isPlaying
     }
 
     // MARK: - Library Scanning & Importing
@@ -161,11 +182,11 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
         let musicDir = Track.musicDirectoryURL
         let rootDocs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
 
-        // Move any audio files dropped into top-level Documents (Files app) into Documents/Music
+        // Move only supported audio/media files dropped into top-level Documents into Documents/Music
         if let topItems = try? fm.contentsOfDirectory(at: rootDocs, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) {
             for item in topItems {
                 let values = try? item.resourceValues(forKeys: [.isRegularFileKey])
-                guard values?.isRegularFile == true else { continue }
+                guard values?.isRegularFile == true, Track.isSupportedMediaFile(item) else { continue }
                 let dest = uniqueDestinationURL(for: item.lastPathComponent, in: musicDir)
                 try? fm.moveItem(at: item, to: dest)
             }
@@ -180,9 +201,15 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
         }
 
         let fileNames = urls
-            .filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
+            .filter {
+                (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true &&
+                Track.isSupportedMediaFile($0)
+            }
             .map(\.lastPathComponent)
             .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+
+        let validSet = Set(fileNames)
+        durationMap = durationMap.filter { validSet.contains($0.key) }
 
         let existingMap = Dictionary(uniqueKeysWithValues: tracks.map { ($0.id, $0) })
         let updatedTracks = fileNames.map { existingMap[$0] ?? Track.fallback(forFileName: $0) }
@@ -190,7 +217,7 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
 
         reconcileQueueWithLibrary()
 
-        for track in updatedTracks where artworkMap[track.id] == nil {
+        for track in updatedTracks where artworkMap[track.id] == nil || durationMap[track.id] == nil {
             loadMetadata(for: track)
         }
     }
@@ -202,7 +229,7 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
             ? shuffleQueue[currentIndex]
             : nil
 
-        // Remove deleted files from the deck
+        // Remove deleted or unsupported non-audio files from the deck
         shuffleQueue = shuffleQueue.filter { validIDs.contains($0) }
 
         // Deduplicate while preserving order
@@ -243,6 +270,7 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
         let fm = FileManager.default
         let musicDir = Track.musicDirectoryURL
         var importedCount = 0
+        var skippedCount = 0
 
         for url in urls {
             let hasAccess = url.startAccessingSecurityScopedResource()
@@ -252,6 +280,11 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
 
             let values = try? url.resourceValues(forKeys: [.isDirectoryKey])
             if values?.isDirectory == true { continue }
+
+            guard Track.isSupportedMediaFile(url) else {
+                skippedCount += 1
+                continue
+            }
 
             let dest = uniqueDestinationURL(for: url.lastPathComponent, in: musicDir)
             do {
@@ -263,8 +296,12 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
         }
 
         scanLibrary()
-        if importedCount > 0 {
+        if importedCount > 0 && skippedCount > 0 {
+            statusMessage = "Added \(importedCount) file\(importedCount == 1 ? "" : "s") (skipped \(skippedCount) non-audio file\(skippedCount == 1 ? "" : "s"))."
+        } else if importedCount > 0 {
             statusMessage = "Added \(importedCount) file\(importedCount == 1 ? "" : "s")."
+        } else if skippedCount > 0 {
+            statusMessage = "Skipped \(skippedCount) unsupported or non-audio file\(skippedCount == 1 ? "" : "s")."
         }
     }
 
@@ -272,6 +309,7 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
         let wasCurrent = (currentTrack?.id == track.id)
         try? FileManager.default.removeItem(at: track.url)
         artworkMap.removeValue(forKey: track.id)
+        durationMap.removeValue(forKey: track.id)
         tracks.removeAll { $0.id == track.id }
         shuffleQueue.removeAll { $0 == track.id }
 
@@ -307,36 +345,63 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
     private func loadMetadata(for track: Track) {
         Task { [weak self] in
             let asset = AVURLAsset(url: track.url)
+            var parsedDuration: Double?
+            if let cmDuration = try? await asset.load(.duration) {
+                let secs = cmDuration.seconds
+                if secs.isFinite && secs > 0 {
+                    parsedDuration = secs
+                }
+            }
+
+            var parsedTitle: String?
+            var parsedArtist: String?
+            var parsedImage: UIImage?
+
             do {
                 let items = try await asset.load(.commonMetadata)
                 let titleItem = AVMetadataItem.metadataItems(from: items, filteredByIdentifier: .commonIdentifierTitle).first
                 let artistItem = AVMetadataItem.metadataItems(from: items, filteredByIdentifier: .commonIdentifierArtist).first
                 let artworkItem = AVMetadataItem.metadataItems(from: items, filteredByIdentifier: .commonIdentifierArtwork).first
 
-                let parsedTitle = try? await titleItem?.load(.stringValue)
-                let parsedArtist = try? await artistItem?.load(.stringValue)
+                parsedTitle = try? await titleItem?.load(.stringValue)
+                parsedArtist = try? await artistItem?.load(.stringValue)
                 let artData = try? await artworkItem?.load(.dataValue)
-                let parsedImage = artData.flatMap { UIImage(data: $0) }
-
-                await MainActor.run {
-                    guard let self else { return }
-                    if let idx = self.tracks.firstIndex(where: { $0.id == track.id }) {
-                        if let t = parsedTitle, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            self.tracks[idx].title = t
-                        }
-                        if let a = parsedArtist, !a.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            self.tracks[idx].artist = a
-                        }
-                    }
-                    if let img = parsedImage {
-                        self.artworkMap[track.id] = img
-                    }
-                    if self.currentTrack?.id == track.id {
-                        self.updateNowPlayingInfo()
-                    }
-                }
+                parsedImage = artData.flatMap { UIImage(data: $0) }
             } catch {
                 // Non-AVAsset containers (e.g., .ogg, .opus, .wma, .ape) gracefully keep filename info.
+            }
+
+            await MainActor.run {
+                guard let self else { return }
+                var changedCurrent = false
+
+                if let secs = parsedDuration {
+                    self.durationMap[track.id] = secs
+                    if self.currentTrack?.id == track.id && self.duration <= 0 {
+                        self.duration = secs
+                        changedCurrent = true
+                    }
+                }
+
+                if let idx = self.tracks.firstIndex(where: { $0.id == track.id }) {
+                    if let t = parsedTitle, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        self.tracks[idx].title = t
+                        if self.currentTrack?.id == track.id { changedCurrent = true }
+                    }
+                    if let a = parsedArtist, !a.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        self.tracks[idx].artist = a
+                        if self.currentTrack?.id == track.id { changedCurrent = true }
+                    }
+                }
+
+                if let img = parsedImage {
+                    self.artworkMap[track.id] = img
+                    if self.currentTrack?.id == track.id { changedCurrent = true }
+                }
+
+                if changedCurrent {
+                    self.updateNowPlayingInfo()
+                }
             }
         }
     }
@@ -406,7 +471,8 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
         vlcPlayer.stop()
 
         currentTime = 0
-        duration = 0
+        duration = durationMap[track.id] ?? 0
+        lastReportedDuration = -1
         lastPlayedID = track.id
 
         configureAudioSession()
@@ -499,25 +565,61 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
     // MARK: - Progress Polling & VLC Delegate
 
     private func startProgressTimer() {
-        progressTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            guard let self, !self.isSeeking else { return }
-            let curTimeObj: VLCTime? = self.vlcPlayer.time
-            let mediaObj: VLCMedia? = self.vlcPlayer.media
-            let lenTimeObj: VLCTime? = mediaObj?.length
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            self?.syncPlaybackProgress()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        progressTimer = timer
+    }
 
-            let curSec = Double(curTimeObj?.intValue ?? 0) / 1000.0
-            let lenSec = Double(lenTimeObj?.intValue ?? 0) / 1000.0
+    private func syncPlaybackProgress() {
+        guard !isSeeking else { return }
+        let curTimeObj: VLCTime? = vlcPlayer.time
+        let mediaObj: VLCMedia? = vlcPlayer.media
+        let lenTimeObj: VLCTime? = mediaObj?.length
 
-            if lenSec > 0 {
-                self.duration = lenSec
+        let curSec = Double(curTimeObj?.intValue ?? 0) / 1000.0
+        let lenSec = Double(lenTimeObj?.intValue ?? 0) / 1000.0
+
+        var shouldUpdateNowPlaying = false
+
+        if lenSec > 0 {
+            if abs(lenSec - duration) > 0.5 || duration <= 0 {
+                duration = lenSec
             }
-            if curSec >= 0 {
-                self.currentTime = min(curSec, self.duration > 0 ? self.duration : curSec)
+            if abs(lenSec - lastReportedDuration) > 0.5 {
+                shouldUpdateNowPlaying = true
             }
-            if self.vlcPlayer.isPlaying != self.isPlaying && self.vlcPlayer.state != .opening && self.vlcPlayer.state != .buffering {
-                self.isPlaying = self.vlcPlayer.isPlaying
-                self.updateNowPlayingInfo()
+        }
+
+        if curSec >= 0 {
+            currentTime = min(curSec, duration > 0 ? duration : curSec)
+        }
+
+        let playerIsPlaying = vlcPlayer.isPlaying
+        if playerIsPlaying != isPlaying && vlcPlayer.state != .opening && vlcPlayer.state != .buffering {
+            isPlaying = playerIsPlaying
+            shouldUpdateNowPlaying = true
+        }
+
+        if currentTrack?.id != lastReportedTrackID || isPlaying != lastReportedPlaying {
+            shouldUpdateNowPlaying = true
+        } else if isPlaying && duration > 0 {
+            let expectedElapsed = lastReportedTime + Date().timeIntervalSince(lastReportedDate)
+            if abs(currentTime - expectedElapsed) > 1.5 {
+                shouldUpdateNowPlaying = true
             }
+        }
+
+        if shouldUpdateNowPlaying {
+            updateNowPlayingInfo()
+        }
+    }
+
+    func mediaPlayerTimeChanged(_ aNotification: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.isTransitioning else { return }
+            self.syncPlaybackProgress()
         }
     }
 
@@ -527,6 +629,7 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
             switch self.vlcPlayer.state {
             case .playing:
                 self.isPlaying = true
+                self.syncPlaybackProgress()
                 self.updateNowPlayingInfo()
             case .paused:
                 self.isPlaying = false
@@ -542,7 +645,8 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
                 }
             case .error:
                 self.isPlaying = false
-                self.statusMessage = "Unable to decode this file."
+                let name = self.currentTrack?.id ?? "this file"
+                self.statusMessage = "Unable to decode \"\(name)\"."
                 self.updateNowPlayingInfo()
             default:
                 break
