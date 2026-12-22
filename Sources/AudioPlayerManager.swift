@@ -26,9 +26,23 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
     private let vlcPlayer = VLCMediaPlayer()
     private var progressTimer: Timer?
     private var isTransitioning = false
+    private var hasPlaybackStartedForCurrentTrack = false
+    private var playStartDate: Date = .distantPast
+    private var lastSeekDate: Date = .distantPast
     private var didAdvanceForCurrentTrack = false
+    private var shouldResumeAfterInterruption = false
     private var lastPlayedID: String?
     private let stateKey = "deckplay_deck_state_v1"
+
+    private let disconnectOutputPorts: Set<AVAudioSession.Port> = [
+        .bluetoothA2DP,
+        .bluetoothHFP,
+        .bluetoothLE,
+        .headphones,
+        .usbAudio,
+        .airPlay,
+        .carAudio
+    ]
 
     private var durationMap: [String: Double] = [:]
     private var lastReportedDuration: Double = -1
@@ -61,25 +75,122 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
         super.init()
         vlcPlayer.delegate = self
         configureAudioSession()
+        configureAudioSessionObservers()
         configureRemoteCommands()
         loadStateAndScan()
         startProgressTimer()
     }
 
     deinit {
+        NotificationCenter.default.removeObserver(self)
         progressTimer?.invalidate()
         vlcPlayer.stop()
     }
 
-    // MARK: - Audio Session & Lock Screen / AirPods Controls
+    // MARK: - Audio Session, Route Disconnect & Lock Screen / AirPods Controls
 
     private func configureAudioSession() {
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default)
+            if session.category != .playback {
+                try session.setCategory(.playback, mode: .default)
+            }
             try session.setActive(true)
         } catch {
             statusMessage = "Audio session warning: \(error.localizedDescription)"
+        }
+    }
+
+    private func configureAudioSessionObservers() {
+        let center = NotificationCenter.default
+        let session = AVAudioSession.sharedInstance()
+
+        center.addObserver(
+            self,
+            selector: #selector(handleAudioRouteChange(_:)),
+            name: AVAudioSession.routeChangeNotification,
+            object: session
+        )
+
+        center.addObserver(
+            self,
+            selector: #selector(handleAudioInterruption(_:)),
+            name: AVAudioSession.interruptionNotification,
+            object: session
+        )
+    }
+
+    @objc private func handleAudioRouteChange(_ notification: Notification) {
+        guard let userInfo = notification.userInfo,
+              let reasonValue = userInfo[AVAudioSessionRouteChangeReasonKey] as? UInt,
+              let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue) else {
+            return
+        }
+
+        if reason == .oldDeviceUnavailable {
+            let previousRoute = userInfo[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription
+            let disconnectedExternalAudio = previousRoute?.outputs.contains {
+                disconnectOutputPorts.contains($0.portType)
+            } ?? true
+
+            guard disconnectedExternalAudio else { return }
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.shouldResumeAfterInterruption = false
+                if self.isPlaying || self.vlcPlayer.isPlaying {
+                    self.pause()
+                }
+            }
+        }
+    }
+
+    @objc private func handleAudioInterruption(_ notification: Notification) {
+        guard let userInfo = notification.userInfo,
+              let typeValue = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: typeValue) else {
+            return
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            switch type {
+            case .began:
+                var isRouteDisconnect = false
+                if #available(iOS 17.0, *),
+                   let reasonValue = userInfo[AVAudioSessionInterruptionReasonKey] as? UInt,
+                   let reason = AVAudioSession.InterruptionReason(rawValue: reasonValue),
+                   reason == .routeDisconnected {
+                    isRouteDisconnect = true
+                }
+
+                if isRouteDisconnect {
+                    self.shouldResumeAfterInterruption = false
+                    if self.isPlaying || self.vlcPlayer.isPlaying {
+                        self.pause()
+                    }
+                } else {
+                    let wasPlaying = self.isPlaying || self.vlcPlayer.isPlaying
+                    if wasPlaying {
+                        self.pause()
+                    }
+                    self.shouldResumeAfterInterruption = wasPlaying
+                }
+
+            case .ended:
+                defer { self.shouldResumeAfterInterruption = false }
+                guard self.shouldResumeAfterInterruption,
+                      let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt else {
+                    return
+                }
+                let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
+                if options.contains(.shouldResume) {
+                    self.resume()
+                }
+
+            @unknown default:
+                break
+            }
         }
     }
 
@@ -134,10 +245,11 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
             MPMediaItemPropertyTitle: track.title,
             MPMediaItemPropertyArtist: track.artist,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0
         ]
 
-        // Only send duration once known so iOS updates the timer immediately instead of sticking on --:--
+        // Only send duration once known so iOS displays the timer cleanly instead of --:--
         if duration > 0 {
             info[MPMediaItemPropertyPlaybackDuration] = duration
         }
@@ -466,7 +578,11 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
 
     private func playCurrentIndex() {
         guard let track = currentTrack else { return }
+        shouldResumeAfterInterruption = false
         isTransitioning = true
+        hasPlaybackStartedForCurrentTrack = false
+        playStartDate = Date()
+        lastSeekDate = .distantPast
         didAdvanceForCurrentTrack = false
         vlcPlayer.stop()
 
@@ -499,12 +615,14 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
     }
 
     func pause() {
+        shouldResumeAfterInterruption = false
         vlcPlayer.pause()
         isPlaying = false
         updateNowPlayingInfo()
     }
 
     func resume() {
+        shouldResumeAfterInterruption = false
         configureAudioSession()
         vlcPlayer.play()
         isPlaying = true
@@ -512,7 +630,9 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
     }
 
     func stopPlayback() {
+        shouldResumeAfterInterruption = false
         isTransitioning = true
+        hasPlaybackStartedForCurrentTrack = false
         vlcPlayer.stop()
         vlcPlayer.media = nil
         isPlaying = false
@@ -551,6 +671,7 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
         guard duration > 0 else { return }
         let clamped = max(0, min(seconds, duration))
         let pos = Float(clamped / duration)
+        lastSeekDate = Date()
         vlcPlayer.position = pos
         currentTime = clamped
         updateNowPlayingInfo()
@@ -578,12 +699,28 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
         let mediaObj: VLCMedia? = vlcPlayer.media
         let lenTimeObj: VLCTime? = mediaObj?.length
 
-        let curSec = Double(curTimeObj?.intValue ?? 0) / 1000.0
-        let lenSec = Double(lenTimeObj?.intValue ?? 0) / 1000.0
+        let rawVlcTimeMs = curTimeObj?.intValue ?? 0
+        let vlcTimeSec = rawVlcTimeMs > 0 ? Double(rawVlcTimeMs) / 1000.0 : 0
+        let posValue = Double(vlcPlayer.position)
+        let posSec = (posValue.isFinite && posValue > 0 && posValue <= 1.0 && duration > 0)
+            ? posValue * duration
+            : 0
+        let curSec = vlcTimeSec > 0 ? vlcTimeSec : posSec
+
+        let rawLenMs = lenTimeObj?.intValue ?? 0
+        let lenSec = rawLenMs > 0 ? Double(rawLenMs) / 1000.0 : 0
+
+        let state = vlcPlayer.state
+        let elapsedSinceStart = Date().timeIntervalSince(playStartDate)
+        let recentlySought = Date().timeIntervalSince(lastSeekDate) < 0.8
+
+        if state == .playing || curSec > 0.2 {
+            hasPlaybackStartedForCurrentTrack = true
+        }
 
         var shouldUpdateNowPlaying = false
 
-        if lenSec > 0 {
+        if lenSec.isFinite && lenSec > 0 {
             if abs(lenSec - duration) > 0.5 || duration <= 0 {
                 duration = lenSec
             }
@@ -592,21 +729,29 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
             }
         }
 
-        if curSec >= 0 {
-            currentTime = min(curSec, duration > 0 ? duration : curSec)
+        if !recentlySought {
+            if curSec > 0 {
+                currentTime = min(curSec, duration > 0 ? duration : curSec)
+            } else if isPlaying && state == .playing && duration > 0 {
+                // Keep the in-app slider advancing if VLC temporarily reports 0 while playing
+                let estimated = lastReportedTime + Date().timeIntervalSince(lastReportedDate)
+                currentTime = min(max(currentTime, estimated), duration)
+            }
         }
 
         let playerIsPlaying = vlcPlayer.isPlaying
-        if playerIsPlaying != isPlaying && vlcPlayer.state != .opening && vlcPlayer.state != .buffering {
+        let isStartingUp = !hasPlaybackStartedForCurrentTrack && elapsedSinceStart < 2.5
+        if (!isStartingUp || playerIsPlaying) && playerIsPlaying != isPlaying && state != .opening && state != .buffering {
             isPlaying = playerIsPlaying
             shouldUpdateNowPlaying = true
         }
 
         if currentTrack?.id != lastReportedTrackID || isPlaying != lastReportedPlaying {
             shouldUpdateNowPlaying = true
-        } else if isPlaying && duration > 0 {
+        } else if isPlaying && duration > 0 && !recentlySought && curSec > 0.2 {
+            // Only resync on drift when VLC reports a real nonzero timestamp so Lock Screen never resets to 0:00
             let expectedElapsed = lastReportedTime + Date().timeIntervalSince(lastReportedDate)
-            if abs(currentTime - expectedElapsed) > 1.5 {
+            if abs(curSec - expectedElapsed) > 1.5 {
                 shouldUpdateNowPlaying = true
             }
         }
@@ -628,15 +773,23 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
             guard let self, !self.isTransitioning else { return }
             switch self.vlcPlayer.state {
             case .playing:
+                self.hasPlaybackStartedForCurrentTrack = true
+                let wasPaused = !self.isPlaying
                 self.isPlaying = true
                 self.syncPlaybackProgress()
-                self.updateNowPlayingInfo()
+                if wasPaused {
+                    self.updateNowPlayingInfo()
+                }
             case .paused:
                 self.isPlaying = false
                 self.updateNowPlayingInfo()
             case .ended:
                 self.handleTrackFinished()
             case .stopped:
+                let elapsedSinceStart = Date().timeIntervalSince(self.playStartDate)
+                guard self.hasPlaybackStartedForCurrentTrack || elapsedSinceStart > 2.0 else {
+                    return
+                }
                 if self.duration > 0 && self.currentTime >= self.duration - 2.0 {
                     self.handleTrackFinished()
                 } else {
