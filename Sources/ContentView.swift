@@ -12,6 +12,7 @@ struct ContentView: View {
     @State private var selectedTab = 0
     @State private var showImporter = false
     @State private var showURLImporter = false
+    @State private var editingTrack: Track?
     @State private var searchText = ""
     @State private var sortOption: LibrarySortOption = .title
 
@@ -87,6 +88,11 @@ struct ContentView: View {
                 .environmentObject(player)
                 .preferredColorScheme(.dark)
         }
+        .sheet(item: $editingTrack) { track in
+            TrackMetadataEditSheet(track: track)
+                .environmentObject(player)
+                .preferredColorScheme(.dark)
+        }
         .alert("DeckPlay", isPresented: Binding(
             get: { player.statusMessage != nil },
             set: { if !$0 { player.statusMessage = nil } }
@@ -94,6 +100,44 @@ struct ContentView: View {
             Button("OK", role: .cancel) { player.statusMessage = nil }
         } message: {
             Text(player.statusMessage ?? "")
+        }
+    }
+
+    @ViewBuilder
+    private func trackMetadataMenuItems(for track: Track, includeDelete: Bool = false) -> some View {
+        Button {
+            editingTrack = track
+        } label: {
+            Label("Edit Title & Artist", systemImage: "pencil")
+        }
+
+        Button {
+            player.swapTitleAndArtist(for: track, refetchCover: false)
+        } label: {
+            Label("Swap Title ↔ Artist", systemImage: "arrow.left.arrow.right")
+        }
+
+        Button {
+            player.swapTitleAndArtist(for: track, refetchCover: true)
+        } label: {
+            Label("Swap & Refetch Cover", systemImage: "photo.badge.arrow.down")
+        }
+
+        if player.hasMetadataOverride(for: track.id) {
+            Button {
+                player.resetTrackMetadataOverride(for: track)
+            } label: {
+                Label("Reset to Automatic Tags", systemImage: "arrow.uturn.backward")
+            }
+        }
+
+        if includeDelete {
+            Divider()
+            Button(role: .destructive) {
+                player.deleteTrack(track)
+            } label: {
+                Label("Delete Track", systemImage: "trash")
+            }
         }
     }
 
@@ -110,7 +154,7 @@ struct ContentView: View {
                 if let track = player.currentTrack {
                     VStack(spacing: 0) {
                         // Subtle top header bar
-                        HStack {
+                        HStack(spacing: 10) {
                             HStack(spacing: 6) {
                                 Image(systemName: "suit.diamond.fill")
                                     .font(.caption2)
@@ -122,6 +166,17 @@ struct ContentView: View {
                             }
 
                             Spacer()
+
+                            Menu {
+                                trackMetadataMenuItems(for: track, includeDelete: false)
+                            } label: {
+                                Image(systemName: "ellipsis")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(DeckTheme.cream)
+                                    .frame(width: 34, height: 34)
+                                    .background(DeckTheme.cream.opacity(0.10))
+                                    .clipShape(Circle())
+                            }
 
                             Button {
                                 showImporter = true
@@ -189,6 +244,12 @@ struct ContentView: View {
                                 Text("Card \(player.currentIndex + 1) of \(player.shuffleQueue.count)")
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(DeckTheme.creamMuted)
+                                if !player.playbackDiagnostic.isEmpty {
+                                    Text("• \(player.playbackDiagnostic)")
+                                        .font(.caption2)
+                                        .foregroundStyle(DeckTheme.creamMuted.opacity(0.75))
+                                        .lineLimit(1)
+                                }
                                 if player.isFetchingCovers && currentImg == nil {
                                     Text("• Finding cover…")
                                         .font(.caption)
@@ -428,6 +489,9 @@ struct ContentView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .contextMenu {
+                            trackMetadataMenuItems(for: track, includeDelete: true)
+                        }
                         .listRowBackground(isCurrent ? DeckTheme.navySurface.opacity(0.75) : Color.clear)
                         .listRowSeparatorTint(DeckTheme.cream.opacity(0.08))
                     }
@@ -454,6 +518,20 @@ struct ContentView: View {
                                         Label(option.rawValue, systemImage: "checkmark")
                                     } else {
                                         Text(option.rawValue)
+                                    }
+                                }
+                            }
+                        }
+
+                        Section("Filename Order") {
+                            ForEach(FilenameOrder.allCases) { order in
+                                Button {
+                                    player.setFilenameOrder(order)
+                                } label: {
+                                    if player.filenameOrder == order {
+                                        Label(order.displayName, systemImage: "checkmark")
+                                    } else {
+                                        Text(order.displayName)
                                     }
                                 }
                             }
@@ -589,6 +667,9 @@ struct ContentView: View {
                 if let current = player.currentTrack {
                     Section {
                         queueRow(current, badge: "NOW", isCurrent: true)
+                            .contextMenu {
+                                trackMetadataMenuItems(for: current, includeDelete: false)
+                            }
                     } header: {
                         Text("Now Playing")
                             .foregroundStyle(DeckTheme.creamMuted)
@@ -610,6 +691,9 @@ struct ContentView: View {
                                 queueRow(track, badge: "#\(index + 1)", isCurrent: false)
                             }
                             .buttonStyle(.plain)
+                            .contextMenu {
+                                trackMetadataMenuItems(for: track, includeDelete: false)
+                            }
                         }
                     }
                 } header: {
@@ -629,6 +713,9 @@ struct ContentView: View {
                                     .opacity(0.55)
                             }
                             .buttonStyle(.plain)
+                            .contextMenu {
+                                trackMetadataMenuItems(for: track, includeDelete: false)
+                            }
                         }
                     } header: {
                         Text("Already Played (\(player.playedTracks.count))")
@@ -686,6 +773,109 @@ struct ContentView: View {
         }
         .padding(.vertical, 2)
         .contentShape(Rectangle())
+    }
+}
+
+// MARK: - Track Title / Artist Editor Sheet
+
+private struct TrackMetadataEditSheet: View {
+    @EnvironmentObject private var player: AudioPlayerManager
+    @Environment(\.dismiss) private var dismiss
+
+    let track: Track
+    @State private var titleText: String
+    @State private var artistText: String
+    @State private var refetchCover = true
+
+    init(track: Track) {
+        self.track = track
+        _titleText = State(initialValue: track.title)
+        _artistText = State(initialValue: track.artist)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Text(track.id)
+                        .font(.caption)
+                        .foregroundStyle(DeckTheme.creamMuted)
+                } header: {
+                    Text("File")
+                }
+
+                Section {
+                    TextField("Title", text: $titleText)
+                        .textInputAutocapitalization(.words)
+                    TextField("Artist", text: $artistText)
+                        .textInputAutocapitalization(.words)
+
+                    Button {
+                        let previousTitle = titleText
+                        titleText = artistText
+                        artistText = previousTitle
+                    } label: {
+                        Label("Swap Title ↔ Artist", systemImage: "arrow.left.arrow.right")
+                            .foregroundStyle(DeckTheme.crimsonSoft)
+                    }
+                } header: {
+                    Text("Track Metadata")
+                }
+
+                Section {
+                    Toggle("Refetch album cover", isOn: $refetchCover)
+                        .tint(DeckTheme.crimson)
+                } footer: {
+                    Text("Turn this on if the current cover is wrong because Title and Artist were reversed.")
+                }
+
+                Section {
+                    Button {
+                        player.updateTrackMetadata(
+                            for: track,
+                            title: titleText,
+                            artist: artistText,
+                            refetchCover: refetchCover
+                        )
+                        dismiss()
+                    } label: {
+                        HStack {
+                            Spacer()
+                            Text("Save Changes")
+                                .fontWeight(.semibold)
+                            Spacer()
+                        }
+                        .foregroundStyle(DeckTheme.cream)
+                    }
+                    .listRowBackground(DeckTheme.crimson)
+                    .disabled(titleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                if player.hasMetadataOverride(for: track.id) {
+                    Section {
+                        Button(role: .destructive) {
+                            player.resetTrackMetadataOverride(for: track)
+                            dismiss()
+                        } label: {
+                            HStack {
+                                Spacer()
+                                Text("Reset to Automatic Tags")
+                                Spacer()
+                            }
+                        }
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(DeckTheme.navyBg.ignoresSafeArea())
+            .navigationTitle("Edit Track Info")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+        }
     }
 }
 
