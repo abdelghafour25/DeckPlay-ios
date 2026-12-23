@@ -144,13 +144,14 @@ struct ContentView: View {
     // MARK: - Player Tab (Apple Music Style + Playing-Card Palette)
 
     private var playerTab: some View {
-        GeometryReader { geo in
-            let currentImg = player.currentTrack.flatMap { player.artworkMap[$0.id] }
-            let artSide = min(max(geo.size.width - 48, 220), max(geo.size.height * 0.44, 220), 348)
+        let currentImg = player.currentTrack.flatMap { player.artworkMap[$0.id] }
 
-            ZStack {
-                DeckAmbientBackdrop(image: currentImg)
+        return GeometryReader { geo in
+            let safeWidth = max(geo.size.width, 1)
+            let safeHeight = max(geo.size.height, 1)
+            let artSide = min(max(safeWidth - 48, 200), max(safeHeight * 0.42, 200), 348)
 
+            Group {
                 if let track = player.currentTrack {
                     VStack(spacing: 0) {
                         // Subtle top header bar
@@ -162,7 +163,7 @@ struct ContentView: View {
                                 Text("DECKPLAY")
                                     .font(.caption2.weight(.bold))
                                     .tracking(2.0)
-                                    .foregroundStyle(DeckTheme.cream.opacity(0.75))
+                                    .foregroundStyle(DeckTheme.cream.opacity(0.78))
                             }
 
                             Spacer()
@@ -174,7 +175,7 @@ struct ContentView: View {
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(DeckTheme.cream)
                                     .frame(width: 34, height: 34)
-                                    .background(DeckTheme.cream.opacity(0.10))
+                                    .background(DeckTheme.cream.opacity(0.12))
                                     .clipShape(Circle())
                             }
 
@@ -185,7 +186,7 @@ struct ContentView: View {
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(DeckTheme.cream)
                                     .frame(width: 34, height: 34)
-                                    .background(DeckTheme.cream.opacity(0.10))
+                                    .background(DeckTheme.cream.opacity(0.12))
                                     .clipShape(Circle())
                             }
                             .buttonStyle(.plain)
@@ -218,7 +219,7 @@ struct ContentView: View {
 
                                     Text(track.artist)
                                         .font(.title3.weight(.medium))
-                                        .foregroundStyle(DeckTheme.creamMuted)
+                                        .foregroundStyle(DeckTheme.cream.opacity(0.76))
                                         .lineLimit(1)
                                 }
 
@@ -228,10 +229,10 @@ struct ContentView: View {
                                     .font(.caption2.bold())
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 4)
-                                    .background(DeckTheme.crimson.opacity(0.20))
+                                    .background(DeckTheme.crimson.opacity(0.22))
                                     .foregroundStyle(DeckTheme.crimsonSoft)
                                     .overlay {
-                                        Capsule().strokeBorder(DeckTheme.crimson.opacity(0.35), lineWidth: 0.7)
+                                        Capsule().strokeBorder(DeckTheme.crimson.opacity(0.38), lineWidth: 0.7)
                                     }
                                     .clipShape(Capsule())
                                     .padding(.top, 4)
@@ -243,17 +244,17 @@ struct ContentView: View {
                                     .foregroundStyle(DeckTheme.crimsonSoft)
                                 Text("Card \(player.currentIndex + 1) of \(player.shuffleQueue.count)")
                                     .font(.caption.weight(.medium))
-                                    .foregroundStyle(DeckTheme.creamMuted)
+                                    .foregroundStyle(DeckTheme.cream.opacity(0.72))
                                 if !player.playbackDiagnostic.isEmpty {
                                     Text("• \(player.playbackDiagnostic)")
                                         .font(.caption2)
-                                        .foregroundStyle(DeckTheme.creamMuted.opacity(0.75))
+                                        .foregroundStyle(DeckTheme.cream.opacity(0.60))
                                         .lineLimit(1)
                                 }
                                 if player.isFetchingCovers && currentImg == nil {
                                     Text("• Finding cover…")
                                         .font(.caption)
-                                        .foregroundStyle(DeckTheme.creamMuted.opacity(0.8))
+                                        .foregroundStyle(DeckTheme.cream.opacity(0.72))
                                 }
                             }
                             .padding(.top, 2)
@@ -329,7 +330,7 @@ struct ContentView: View {
                                 .foregroundStyle(DeckTheme.cream)
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 9)
-                                .background(DeckTheme.cream.opacity(0.11))
+                                .background(DeckTheme.cream.opacity(0.12))
                                 .overlay {
                                     Capsule().strokeBorder(DeckTheme.cardBorder, lineWidth: 0.7)
                                 }
@@ -348,7 +349,7 @@ struct ContentView: View {
                                 .foregroundStyle(DeckTheme.cream)
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 9)
-                                .background(DeckTheme.cream.opacity(0.11))
+                                .background(DeckTheme.cream.opacity(0.12))
                                 .overlay {
                                     Capsule().strokeBorder(DeckTheme.cardBorder, lineWidth: 0.7)
                                 }
@@ -360,7 +361,7 @@ struct ContentView: View {
 
                             AirPlayRoutePicker()
                                 .frame(width: 38, height: 38)
-                                .background(DeckTheme.cream.opacity(0.11))
+                                .background(DeckTheme.cream.opacity(0.12))
                                 .overlay {
                                     Circle().strokeBorder(DeckTheme.cardBorder, lineWidth: 0.7)
                                 }
@@ -369,6 +370,7 @@ struct ContentView: View {
                         .padding(.horizontal, 24)
                         .padding(.bottom, 18)
                     }
+                    .frame(width: safeWidth, height: safeHeight, alignment: .top)
                 } else {
                     VStack(spacing: 20) {
                         DeckCardPlaceholder()
@@ -400,8 +402,16 @@ struct ContentView: View {
                         }
                         .buttonStyle(.plain)
                     }
+                    .frame(width: safeWidth, height: safeHeight, alignment: .center)
                 }
             }
+            .frame(width: safeWidth, height: safeHeight)
+            .clipped()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            DeckAmbientBackdrop(image: currentImg)
+                .ignoresSafeArea()
         }
     }
 
