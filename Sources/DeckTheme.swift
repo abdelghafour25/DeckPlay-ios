@@ -160,72 +160,229 @@ struct TrackArtworkView: View {
     var showBorder: Bool = true
 
     var body: some View {
-        Group {
-            if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-            } else {
-                DeckCardPlaceholder()
+        Color.clear
+            .aspectRatio(1, contentMode: .fit)
+            .overlay {
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    DeckCardPlaceholder()
+                }
             }
-        }
-        .aspectRatio(1, contentMode: .fit)
-        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .overlay {
-            if showBorder {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(DeckTheme.cardBorderStrong, lineWidth: 0.8)
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay {
+                if showBorder {
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .strokeBorder(DeckTheme.cardBorderStrong, lineWidth: 0.8)
+                }
             }
-        }
     }
 }
 
-// MARK: - Apple Music-Style Blurred Cover Backdrop
+// MARK: - Cover-Extracted Blended Color Backdrop (Strictly Screen-Clamped)
+
+private struct DeckAmbientPalette: Equatable {
+    let top: Color
+    let mid: Color
+    let accent: Color
+    let bottom: Color
+
+    static let defaultDeck = DeckAmbientPalette(
+        top: Color(hex: 0x3E1E30),
+        mid: Color(hex: 0x1D2542),
+        accent: DeckTheme.crimson.opacity(0.62),
+        bottom: Color(hex: 0x111728)
+    )
+
+    static func extract(from image: UIImage?) -> DeckAmbientPalette {
+        guard let image, let cgImage = image.cgImage else { return .defaultDeck }
+
+        let size = 24
+        var pixels = [UInt8](repeating: 0, count: size * size * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+
+        let rendered = pixels.withUnsafeMutableBytes { raw -> Bool in
+            guard let base = raw.baseAddress,
+                  let ctx = CGContext(
+                      data: base,
+                      width: size,
+                      height: size,
+                      bitsPerComponent: 8,
+                      bytesPerRow: size * 4,
+                      space: colorSpace,
+                      bitmapInfo: bitmapInfo
+                  ) else {
+                return false
+            }
+            ctx.interpolationQuality = .low
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: size, height: size))
+            return true
+        }
+
+        guard rendered else { return .defaultDeck }
+
+        var topR = 0.0, topG = 0.0, topB = 0.0, topCount = 0.0
+        var botR = 0.0, botG = 0.0, botB = 0.0, botCount = 0.0
+        var allR = 0.0, allG = 0.0, allB = 0.0, allCount = 0.0
+        var vibR = 0.0, vibG = 0.0, vibB = 0.0, vibWeight = 0.0
+
+        for y in 0..<size {
+            for x in 0..<size {
+                let idx = (y * size + x) * 4
+                let a = Double(pixels[idx + 3]) / 255.0
+                guard a >= 0.5 else { continue }
+
+                let r = min(max(Double(pixels[idx]) / 255.0 / a, 0), 1)
+                let g = min(max(Double(pixels[idx + 1]) / 255.0 / a, 0), 1)
+                let b = min(max(Double(pixels[idx + 2]) / 255.0 / a, 0), 1)
+
+                allR += r; allG += g; allB += b; allCount += 1.0
+
+                if y < size / 3 {
+                    topR += r; topG += g; topB += b; topCount += 1.0
+                } else if y >= (size * 2) / 3 {
+                    botR += r; botG += g; botB += b; botCount += 1.0
+                }
+
+                var h: CGFloat = 0
+                var s: CGFloat = 0
+                var v: CGFloat = 0
+                UIColor(red: r, green: g, blue: b, alpha: 1.0).getHue(&h, saturation: &s, brightness: &v, alpha: nil)
+
+                if v >= 0.14 && v <= 0.92 {
+                    let w = Double(s * s) + 0.04
+                    vibR += r * w; vibG += g * w; vibB += b * w; vibWeight += w
+                }
+            }
+        }
+
+        guard allCount > 0 else { return .defaultDeck }
+
+        let avgAll = (allR / allCount, allG / allCount, allB / allCount)
+        let avgTop = topCount > 0 ? (topR / topCount, topG / topCount, topB / topCount) : avgAll
+        let avgBot = botCount > 0 ? (botR / botCount, botG / botCount, botB / botCount) : avgAll
+        let avgVib = vibWeight > 0 ? (vibR / vibWeight, vibG / vibWeight, vibB / vibWeight) : avgAll
+
+        return DeckAmbientPalette(
+            top: tunedColor(r: avgTop.0, g: avgTop.1, b: avgTop.2, minBright: 0.24, maxBright: 0.66, satBoost: 1.28),
+            mid: tunedColor(r: avgAll.0, g: avgAll.1, b: avgAll.2, minBright: 0.18, maxBright: 0.48, satBoost: 1.22),
+            accent: tunedColor(r: avgVib.0, g: avgVib.1, b: avgVib.2, minBright: 0.24, maxBright: 0.64, satBoost: 1.40),
+            bottom: tunedColor(r: avgBot.0, g: avgBot.1, b: avgBot.2, minBright: 0.10, maxBright: 0.34, satBoost: 1.18)
+        )
+    }
+
+    private static func tunedColor(
+        r: Double,
+        g: Double,
+        b: Double,
+        minBright: Double,
+        maxBright: Double,
+        satBoost: Double
+    ) -> Color {
+        var h: CGFloat = 0
+        var s: CGFloat = 0
+        var v: CGFloat = 0
+        UIColor(red: r, green: g, blue: b, alpha: 1.0).getHue(&h, saturation: &s, brightness: &v, alpha: nil)
+
+        let newS = s > 0.08 ? min(max(Double(s) * satBoost, 0), 0.90) : Double(s)
+        let newV = min(max(Double(v), minBright), maxBright)
+        return Color(hue: Double(h), saturation: newS, brightness: newV)
+    }
+}
 
 struct DeckAmbientBackdrop: View {
     let image: UIImage?
 
-    var body: some View {
-        ZStack {
-            DeckTheme.navyBg
+    @State private var palette: DeckAmbientPalette = .defaultDeck
 
-            if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-                    .saturation(1.35)
-                    .blur(radius: 72)
-                    .opacity(0.62)
-                    .scaleEffect(1.25)
-                    .id(ObjectIdentifier(image))
-                    .transition(.opacity)
-            } else {
-                RadialGradient(
-                    colors: [
-                        DeckTheme.crimson.opacity(0.28),
-                        DeckTheme.navySurface.opacity(0.45),
-                        DeckTheme.navyBg
+    private var imageKey: ObjectIdentifier? {
+        image.map(ObjectIdentifier.init)
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let w = max(proxy.size.width, 1)
+            let h = max(proxy.size.height, 1)
+
+            ZStack {
+                DeckTheme.navyBg
+
+                // Full-bleed gradient driven by the cover's extracted top, mid, and bottom colors
+                LinearGradient(
+                    stops: [
+                        .init(color: palette.top, location: 0.0),
+                        .init(color: palette.mid, location: 0.48),
+                        .init(color: palette.bottom, location: 0.86),
+                        .init(color: DeckTheme.navyBg, location: 1.0)
                     ],
-                    center: .top,
-                    startRadius: 30,
-                    endRadius: 520
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+
+                // Softly blurred cover wash locked inside the screen dimensions
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: w * 1.18, height: h * 1.18)
+                        .saturation(1.55)
+                        .blur(radius: 58)
+                        .opacity(0.46)
+                        .clipped()
+                        .id(ObjectIdentifier(image))
+                        .transition(.opacity)
+                }
+
+                // Blended color pools inspired by Apple Music
+                RadialGradient(
+                    colors: [palette.top.opacity(0.58), .clear],
+                    center: .topLeading,
+                    startRadius: 12,
+                    endRadius: max(w, h) * 0.72
+                )
+
+                RadialGradient(
+                    colors: [palette.accent.opacity(0.44), .clear],
+                    center: UnitPoint(x: 0.82, y: 0.34),
+                    startRadius: 12,
+                    endRadius: max(w, h) * 0.65
+                )
+
+                RadialGradient(
+                    colors: [palette.bottom.opacity(0.52), .clear],
+                    center: .bottom,
+                    startRadius: 12,
+                    endRadius: max(w, h) * 0.68
+                )
+
+                // Subtle readability scrim that preserves the blended cover hues
+                LinearGradient(
+                    stops: [
+                        .init(color: Color.black.opacity(0.14), location: 0.0),
+                        .init(color: Color.black.opacity(0.24), location: 0.48),
+                        .init(color: DeckTheme.navyBg.opacity(0.56), location: 0.78),
+                        .init(color: DeckTheme.navyBg.opacity(0.84), location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
                 )
             }
-
-            // Soft vignette + readable midnight navy fade toward bottom controls
-            LinearGradient(
-                stops: [
-                    .init(color: DeckTheme.navyBg.opacity(0.28), location: 0.0),
-                    .init(color: DeckTheme.navyBg.opacity(0.55), location: 0.52),
-                    .init(color: DeckTheme.navyBg.opacity(0.92), location: 0.82),
-                    .init(color: DeckTheme.navyBg, location: 1.0)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
+            .frame(width: w, height: h)
+            .clipped()
         }
-        .animation(.easeInOut(duration: 0.55), value: image != nil)
+        .allowsHitTesting(false)
         .ignoresSafeArea()
+        .onAppear {
+            palette = DeckAmbientPalette.extract(from: image)
+        }
+        .onChange(of: imageKey) { _, _ in
+            withAnimation(.easeInOut(duration: 0.6)) {
+                palette = DeckAmbientPalette.extract(from: image)
+            }
+        }
     }
 }
 
