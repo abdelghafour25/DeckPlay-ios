@@ -1,6 +1,27 @@
 import Foundation
 import CryptoKit
 
+enum FilenameOrder: String, Codable, CaseIterable, Identifiable {
+    case titleDashArtist
+    case artistDashTitle
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .titleDashArtist:
+            return "Title - Artist"
+        case .artistDashTitle:
+            return "Artist - Title"
+        }
+    }
+}
+
+struct TrackMetadataOverride: Codable, Equatable {
+    var title: String
+    var artist: String
+}
+
 struct Track: Identifiable, Codable, Equatable {
     /// Filename relative to Documents/Music so Sideloadly refreshes never break paths.
     let id: String
@@ -18,7 +39,7 @@ struct Track: Identifiable, Codable, Equatable {
         "dtshd", "amr", "awb", "ra", "rm", "ram", "mp2", "mp1", "mpa",
         "mka", "adts", "3gp", "3g2", "mid", "midi", "kar", "mod", "xm",
         "it", "s3m", "vox", "gsm", "pcm", "mlp", "thd",
-        // Video containers (VLC plays their audio tracks)
+        // Video containers (VLC/AVPlayer plays their audio tracks)
         "mp4", "m4v", "mkv", "webm", "mov", "avi", "flv", "wmv", "ts",
         "m2ts", "mts", "vob", "ogv", "mpg", "mpeg", "divx"
     ]
@@ -28,6 +49,18 @@ struct Track: Identifiable, Codable, Equatable {
     static func isSupportedMediaFile(_ url: URL) -> Bool {
         let ext = url.pathExtension.lowercased()
         return !ext.isEmpty && supportedExtensions.contains(ext)
+    }
+
+    static func fileSizeBytes(at url: URL) -> Int64? {
+        if let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+           let size = values.fileSize {
+            return Int64(size)
+        }
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let num = attrs[.size] as? NSNumber {
+            return num.int64Value
+        }
+        return nil
     }
 
     var url: URL {
@@ -73,8 +106,12 @@ struct Track: Identifiable, Codable, Equatable {
         return nil
     }
 
-    /// Cleans download tags and splits "Title - Artist" filenames into separate fields.
-    static func parseDisplayMetadata(from raw: String, defaultArtist: String = "Local Audio") -> (title: String, artist: String) {
+    /// Cleans download tags and splits hyphenated filenames according to the selected FilenameOrder.
+    static func parseDisplayMetadata(
+        from raw: String,
+        defaultArtist: String = "Local Audio",
+        order: FilenameOrder = .titleDashArtist
+    ) -> (title: String, artist: String) {
         var working = raw.trimmingCharacters(in: .whitespacesAndNewlines)
 
         // Replace underscores with spaces when the name contains no regular spaces.
@@ -106,16 +143,26 @@ struct Track: Identifiable, Codable, Equatable {
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
 
-            // Drop a leading numeric track prefix like "01 - Title - Artist".
+            // Drop a leading numeric track prefix like "01 - Title - Artist" or "002 - Artist - Title".
             if parts.count >= 3,
-               parts[0].count <= 2,
+               parts[0].count <= 3,
                parts[0].allSatisfy({ $0.isNumber }) {
                 parts.removeFirst()
             }
 
             if parts.count >= 2 {
-                let parsedArtist = parts.removeLast()
-                let parsedTitle = parts.joined(separator: " - ")
+                let parsedArtist: String
+                let parsedTitle: String
+
+                switch order {
+                case .titleDashArtist:
+                    parsedArtist = parts.removeLast()
+                    parsedTitle = parts.joined(separator: " - ")
+                case .artistDashTitle:
+                    parsedArtist = parts.removeFirst()
+                    parsedTitle = parts.joined(separator: " - ")
+                }
+
                 if !parsedTitle.isEmpty && !parsedArtist.isEmpty {
                     return (title: parsedTitle, artist: parsedArtist)
                 }
@@ -125,10 +172,13 @@ struct Track: Identifiable, Codable, Equatable {
         return (title: working.isEmpty ? raw : working, artist: defaultArtist)
     }
 
-    static func fallback(forFileName fileName: String) -> Track {
+    static func fallback(
+        forFileName fileName: String,
+        order: FilenameOrder = .titleDashArtist
+    ) -> Track {
         let ext = (fileName as NSString).pathExtension.uppercased()
         let base = (fileName as NSString).deletingPathExtension
-        let parsed = parseDisplayMetadata(from: base.isEmpty ? fileName : base)
+        let parsed = parseDisplayMetadata(from: base.isEmpty ? fileName : base, order: order)
         return Track(
             id: fileName,
             title: parsed.title,
