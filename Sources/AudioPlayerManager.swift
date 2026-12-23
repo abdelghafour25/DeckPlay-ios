@@ -24,8 +24,423 @@ private enum DurationSource: Int {
     case vlc = 1
     case avPlayer = 2
     case avAudioPlayer = 3
-    case avAudioFile = 4
-    case preciseAsset = 5
+    case preciseAsset = 4
+    case avAudioFile = 5
+    case packetScan = 6
+    case mpegFrameScan = 7
+}
+
+private enum ExactDurationScanner {
+    private static let mpegExtensions: Set<String> = ["mp3", "mp2", "mp1", "mpa"]
+    private static let losslessExtensions: Set<String> = ["flac", "wav", "wave", "aiff", "aif", "aifc", "caf", "alac"]
+
+    private static let bitrateV1L1 = [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0]
+    private static let bitrateV1L2 = [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0]
+    private static let bitrateV1L3 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0]
+    private static let bitrateV2L1 = [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0]
+    private static let bitrateV2L23 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0]
+
+    private static let srV1 = [44100, 48000, 32000, 0]
+    private static let srV2 = [22050, 24000, 16000, 0]
+    private static let srV25 = [11025, 12000, 8000, 0]
+
+    private static let id3Bytes: [UInt8] = [0x49, 0x44, 0x33]
+    private static let xingBytes: [UInt8] = [0x58, 0x69, 0x6E, 0x67]
+    private static let infoBytes: [UInt8] = [0x49, 0x6E, 0x66, 0x6F]
+    private static let vbriBytes: [UInt8] = [0x56, 0x42, 0x52, 0x49]
+    private static let tagBytes: [UInt8] = [0x54, 0x41, 0x47]
+    private static let apeBytes: [UInt8] = [0x41, 0x50, 0x45, 0x54, 0x41, 0x47, 0x45, 0x58]
+    private static let lyricsBytes: [UInt8] = [0x4C, 0x59, 0x52, 0x49, 0x43, 0x53, 0x42, 0x45, 0x47, 0x49, 0x4E]
+
+    private struct MPEGFrameHeader {
+        let versionBits: Int
+        let layerBits: Int
+        let sampleRate: Int
+        let samplesPerFrame: Int
+        let frameLength: Int
+        let channelMode: Int
+    }
+
+    private static func isValid(_ secs: Double) -> Bool {
+        secs.isFinite && secs >= 1.0 && secs < 43_200.0
+    }
+
+    static func measureDuration(
+        for url: URL,
+        fileExtension ext: String,
+        isAudioOnly: Bool
+    ) async -> (seconds: Double, source: DurationSource)? {
+        if mpegExtensions.contains(ext),
+           let mpegSecs = scanMPEGFrameDuration(url: url),
+           isValid(mpegSecs) {
+            return (mpegSecs, .mpegFrameScan)
+        }
+
+        if losslessExtensions.contains(ext),
+           let audioFileSecs = scanAVAudioFileDuration(url: url),
+           isValid(audioFileSecs) {
+            return (audioFileSecs, .avAudioFile)
+        }
+
+        if let packetSecs = await scanCompressedPacketDuration(url: url),
+           isValid(packetSecs) {
+            return (packetSecs, .packetScan)
+        }
+
+        if isAudioOnly,
+           let audioFileSecs = scanAVAudioFileDuration(url: url),
+           isValid(audioFileSecs) {
+            return (audioFileSecs, .avAudioFile)
+        }
+
+        // Last resort: isolated precise AVURLAsset (never reused by playback AVPlayer).
+        let preciseAsset = AVURLAsset(
+            url: url,
+            options: [AVURLAssetPreferPreciseDurationAndTimingKey: true]
+        )
+        if let cmDuration = try? await preciseAsset.load(.duration), cmDuration.isNumeric {
+            let secs = cmDuration.seconds
+            if isValid(secs) {
+                return (secs, .preciseAsset)
+            }
+        }
+
+        return nil
+    }
+
+    private static func scanAVAudioFileDuration(url: URL) -> Double? {
+        guard let audioFile = try? AVAudioFile(forReading: url) else { return nil }
+        let sampleRate = audioFile.fileFormat.sampleRate
+        guard sampleRate > 0 && audioFile.length > 0 else { return nil }
+        let secs = Double(audioFile.length) / sampleRate
+        return isValid(secs) ? secs : nil
+    }
+
+    private static func scanCompressedPacketDuration(url: URL) async -> Double? {
+        let asset = AVURLAsset(url: url)
+
+        guard let tracks = try? await asset.loadTracks(withMediaType: .audio),
+              let audioTrack = tracks.first,
+              let reader = try? AVAssetReader(asset: asset) else {
+            return nil
+        }
+
+        // outputSettings: nil walks compressed packet headers only (fast, no PCM decode).
+        let output = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: nil)
+        output.alwaysCopiesSampleData = false
+
+        guard reader.canAdd(output) else { return nil }
+        reader.add(output)
+        guard reader.startReading() else { return nil }
+
+        var totalPackets = 0
+        var validDurationPackets = 0
+        var summedDuration = 0.0
+        var minPTS = Double.infinity
+        var maxEndTime = 0.0
+
+        while reader.status == .reading {
+            if Task.isCancelled {
+                reader.cancelReading()
+                return nil
+            }
+
+            let keepGoing = autoreleasepool { () -> Bool in
+                guard let sampleBuffer = output.copyNextSampleBuffer() else { return false }
+
+                let sampleDuration = CMSampleBufferGetDuration(sampleBuffer)
+                let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+                totalPackets += 1
+
+                let validDur = (sampleDuration.isNumeric && sampleDuration.seconds.isFinite && sampleDuration.seconds > 0)
+                    ? sampleDuration.seconds
+                    : 0
+                if validDur > 0 {
+                    validDurationPackets += 1
+                    summedDuration += validDur
+                }
+
+                if pts.isNumeric && pts.seconds.isFinite {
+                    minPTS = min(minPTS, pts.seconds)
+                    maxEndTime = max(maxEndTime, pts.seconds + validDur)
+                }
+
+                return true
+            }
+
+            if !keepGoing { break }
+        }
+
+        guard reader.status == .completed else { return nil }
+
+        if totalPackets > 0 && validDurationPackets == totalPackets && isValid(summedDuration) {
+            return summedDuration
+        }
+
+        if maxEndTime > 0 {
+            let effectiveStart = (minPTS.isFinite && minPTS > 0) ? minPTS : 0
+            let span = maxEndTime - effectiveStart
+            if isValid(span) {
+                return span
+            }
+        }
+
+        return nil
+    }
+
+    private static func scanMPEGFrameDuration(url: URL) -> Double? {
+        guard let fileSize = Track.fileSizeBytes(at: url),
+              fileSize > 0,
+              fileSize <= 250_000_000,
+              let data = try? Data(contentsOf: url, options: .mappedIfSafe) else {
+            return nil
+        }
+
+        return data.withUnsafeBytes { rawBuffer -> Double? in
+            guard let ptr = rawBuffer.bindMemory(to: UInt8.self).baseAddress else { return nil }
+            let totalCount = rawBuffer.count
+            let end = trimTrailingTags(ptr: ptr, count: totalCount)
+            var pos = skipLeadingID3v2(ptr: ptr, start: 0, end: end)
+
+            // Require 3 consecutive matching frames to lock onto genuine audio past cover/padding bytes.
+            var startPos: Int?
+            let scanLimit = min(end, pos + 256 * 1024)
+            while pos + 4 <= scanLimit {
+                if let h1 = parseMPEGHeader(ptr: ptr, pos: pos, end: end) {
+                    let p2 = pos + h1.frameLength
+                    if let h2 = parseMPEGHeader(ptr: ptr, pos: p2, end: end),
+                       h2.versionBits == h1.versionBits,
+                       h2.layerBits == h1.layerBits,
+                       h2.sampleRate == h1.sampleRate {
+                        let p3 = p2 + h2.frameLength
+                        if let h3 = parseMPEGHeader(ptr: ptr, pos: p3, end: end),
+                           h3.versionBits == h1.versionBits,
+                           h3.layerBits == h1.layerBits,
+                           h3.sampleRate == h1.sampleRate {
+                            startPos = pos
+                            break
+                        }
+                    }
+                }
+                pos += 1
+            }
+
+            guard let lockedStart = startPos,
+                  let first = parseMPEGHeader(ptr: ptr, pos: lockedStart, end: end) else {
+                return nil
+            }
+
+            var totalSamples = 0
+            var validFrames = 0
+            pos = lockedStart
+
+            while pos + 4 <= end {
+                if end - pos <= 256 && matchesASCII(ptr, at: pos, end: end, bytes: tagBytes) {
+                    break
+                }
+                if matchesASCII(ptr, at: pos, end: end, bytes: apeBytes) ||
+                   matchesASCII(ptr, at: pos, end: end, bytes: lyricsBytes) {
+                    break
+                }
+
+                if let h = parseMPEGHeader(ptr: ptr, pos: pos, end: end),
+                   h.versionBits == first.versionBits,
+                   h.layerBits == first.layerBits,
+                   h.sampleRate == first.sampleRate {
+                    let nextPos = pos + h.frameLength
+                    guard nextPos > pos && nextPos <= end else { break }
+
+                    // Skip Xing/Info/VBRI header frame so it never inflates or poisons the count.
+                    if validFrames == 0 && isVBRInfoFrame(ptr: ptr, pos: pos, end: end, header: h) {
+                        pos = nextPos
+                        continue
+                    }
+
+                    totalSamples += h.samplesPerFrame
+                    validFrames += 1
+                    pos = nextPos
+                } else {
+                    // Resync cleanly over short corrupted gaps or mid-stream padding.
+                    var resynced = false
+                    let resyncLimit = min(end, pos + 4096)
+                    var search = pos + 1
+                    while search + 4 <= resyncLimit {
+                        if let hs = parseMPEGHeader(ptr: ptr, pos: search, end: end),
+                           hs.versionBits == first.versionBits,
+                           hs.layerBits == first.layerBits,
+                           hs.sampleRate == first.sampleRate {
+                            let nextSearch = search + hs.frameLength
+                            if let hs2 = parseMPEGHeader(ptr: ptr, pos: nextSearch, end: end),
+                               hs2.versionBits == first.versionBits,
+                               hs2.layerBits == first.layerBits,
+                               hs2.sampleRate == first.sampleRate {
+                                pos = search
+                                resynced = true
+                                break
+                            }
+                        }
+                        search += 1
+                    }
+                    if !resynced { break }
+                }
+            }
+
+            guard validFrames >= 10, first.sampleRate > 0 else { return nil }
+            let secs = Double(totalSamples) / Double(first.sampleRate)
+            return isValid(secs) ? secs : nil
+        }
+    }
+
+    private static func matchesASCII(_ ptr: UnsafePointer<UInt8>, at pos: Int, end: Int, bytes: [UInt8]) -> Bool {
+        guard pos >= 0 && pos + bytes.count <= end else { return false }
+        for i in 0..<bytes.count {
+            if ptr[pos + i] != bytes[i] { return false }
+        }
+        return true
+    }
+
+    private static func skipLeadingID3v2(ptr: UnsafePointer<UInt8>, start: Int, end: Int) -> Int {
+        var pos = start
+        while pos + 10 <= end && matchesASCII(ptr, at: pos, end: end, bytes: id3Bytes) {
+            let flags = ptr[pos + 5]
+            let s0 = ptr[pos + 6]
+            let s1 = ptr[pos + 7]
+            let s2 = ptr[pos + 8]
+            let s3 = ptr[pos + 9]
+            if ((s0 | s1 | s2 | s3) & 0x80) != 0 { break }
+            let tagSize = (Int(s0) << 21) | (Int(s1) << 14) | (Int(s2) << 7) | Int(s3)
+            let footer = (flags & 0x10) != 0 ? 10 : 0
+            let nextPos = pos + 10 + tagSize + footer
+            guard nextPos > pos && nextPos <= end else { return end }
+            pos = nextPos
+        }
+        return pos
+    }
+
+    private static func trimTrailingTags(ptr: UnsafePointer<UInt8>, count: Int) -> Int {
+        var end = count
+        if end >= 128 && matchesASCII(ptr, at: end - 128, end: end, bytes: tagBytes) {
+            end -= 128
+        }
+        if end >= 32 && matchesASCII(ptr, at: end - 32, end: end, bytes: apeBytes) {
+            let footer = end - 32
+            let sizeU32 = UInt32(ptr[footer + 12])
+                | (UInt32(ptr[footer + 13]) << 8)
+                | (UInt32(ptr[footer + 14]) << 16)
+                | (UInt32(ptr[footer + 15]) << 24)
+            let flags = UInt32(ptr[footer + 20])
+                | (UInt32(ptr[footer + 21]) << 8)
+                | (UInt32(ptr[footer + 22]) << 16)
+                | (UInt32(ptr[footer + 23]) << 24)
+            if sizeU32 >= 32 && sizeU32 <= UInt32(end) {
+                let headerSize = (flags & 0x8000_0000) != 0 ? 32 : 0
+                let totalBytes = Int(sizeU32) + headerSize
+                if totalBytes <= end {
+                    end -= totalBytes
+                }
+            }
+        }
+        return end
+    }
+
+    private static func parseMPEGHeader(ptr: UnsafePointer<UInt8>, pos: Int, end: Int) -> MPEGFrameHeader? {
+        guard pos >= 0 && pos + 4 <= end else { return nil }
+        let b0 = ptr[pos]
+        let b1 = ptr[pos + 1]
+        let b2 = ptr[pos + 2]
+        let b3 = ptr[pos + 3]
+
+        guard b0 == 0xFF && (b1 & 0xE0) == 0xE0 else { return nil }
+
+        let versionBits = Int((b1 >> 3) & 0x03) // 0=2.5, 1=reserved, 2=2, 3=1
+        let layerBits = Int((b1 >> 1) & 0x03)   // 0=reserved, 1=III, 2=II, 3=I
+        let bitrateIdx = Int((b2 >> 4) & 0x0F)
+        let srIdx = Int((b2 >> 2) & 0x03)
+        let padding = Int((b2 >> 1) & 0x01)
+        let channelMode = Int((b3 >> 6) & 0x03)
+
+        guard versionBits != 1,
+              layerBits != 0,
+              bitrateIdx != 0,
+              bitrateIdx != 15,
+              srIdx != 3 else {
+            return nil
+        }
+
+        let sampleRate: Int
+        let bitrate: Int
+        let samplesPerFrame: Int
+        let frameLength: Int
+
+        if versionBits == 3 {
+            sampleRate = srV1[srIdx]
+            if layerBits == 3 {
+                bitrate = bitrateV1L1[bitrateIdx] * 1000
+                samplesPerFrame = 384
+                frameLength = (12 * bitrate / sampleRate + padding) * 4
+            } else if layerBits == 2 {
+                bitrate = bitrateV1L2[bitrateIdx] * 1000
+                samplesPerFrame = 1152
+                frameLength = 144 * bitrate / sampleRate + padding
+            } else {
+                bitrate = bitrateV1L3[bitrateIdx] * 1000
+                samplesPerFrame = 1152
+                frameLength = 144 * bitrate / sampleRate + padding
+            }
+        } else {
+            sampleRate = (versionBits == 2) ? srV2[srIdx] : srV25[srIdx]
+            if layerBits == 3 {
+                bitrate = bitrateV2L1[bitrateIdx] * 1000
+                samplesPerFrame = 384
+                frameLength = (12 * bitrate / sampleRate + padding) * 4
+            } else if layerBits == 2 {
+                bitrate = bitrateV2L23[bitrateIdx] * 1000
+                samplesPerFrame = 1152
+                frameLength = 144 * bitrate / sampleRate + padding
+            } else {
+                bitrate = bitrateV2L23[bitrateIdx] * 1000
+                samplesPerFrame = 576
+                frameLength = 72 * bitrate / sampleRate + padding
+            }
+        }
+
+        guard sampleRate > 0 && frameLength >= 4 else { return nil }
+        return MPEGFrameHeader(
+            versionBits: versionBits,
+            layerBits: layerBits,
+            sampleRate: sampleRate,
+            samplesPerFrame: samplesPerFrame,
+            frameLength: frameLength,
+            channelMode: channelMode
+        )
+    }
+
+    private static func isVBRInfoFrame(
+        ptr: UnsafePointer<UInt8>,
+        pos: Int,
+        end: Int,
+        header: MPEGFrameHeader
+    ) -> Bool {
+        if header.layerBits == 1 {
+            let sideInfoSize: Int
+            if header.versionBits == 3 {
+                sideInfoSize = (header.channelMode == 3) ? 17 : 32
+            } else {
+                sideInfoSize = (header.channelMode == 3) ? 9 : 17
+            }
+            let xingPos = pos + 4 + sideInfoSize
+            if matchesASCII(ptr, at: xingPos, end: end, bytes: xingBytes) ||
+               matchesASCII(ptr, at: xingPos, end: end, bytes: infoBytes) {
+                return true
+            }
+        }
+
+        if matchesASCII(ptr, at: pos + 36, end: end, bytes: vbriBytes) {
+            return true
+        }
+
+        return false
+    }
 }
 
 final class AudioPlayerManager: NSObject, ObservableObject, AVAudioPlayerDelegate, VLCMediaPlayerDelegate {
@@ -84,10 +499,14 @@ final class AudioPlayerManager: NSObject, ObservableObject, AVAudioPlayerDelegat
     private let stateKey = "deckplay_deck_state_v1"
     // Bumped to v2 to clear old false misses from MusicBrainz 503s.
     private let coverAttemptsKey = "deckplay_cover_attempts_v2"
-    private let legacyDurationsKey = "deckplay_durations_v1"
-    // Bumped to v2 to discard inaccurate VBR/opening duration estimates cached by v1.
-    private let durationsKey = "deckplay_durations_v2"
-    private let durationSourcesKey = "deckplay_duration_sources_v2"
+    private let legacyDurationKeys = [
+        "deckplay_durations_v1",
+        "deckplay_durations_v2",
+        "deckplay_duration_sources_v2"
+    ]
+    // Bumped to v3 to discard overestimated VBR/header duration estimates cached by v1/v2.
+    private let durationsKey = "deckplay_durations_v3"
+    private let durationSourcesKey = "deckplay_duration_sources_v3"
     private let metadataOverridesKey = "deckplay_metadata_overrides_v1"
     private let filenameOrderKey = "deckplay_filename_order_v1"
     private let coverRetryInterval: TimeInterval = 86_400
@@ -382,8 +801,10 @@ final class AudioPlayerManager: NSObject, ObservableObject, AVAudioPlayerDelegat
     // MARK: - Persistence Helpers
 
     private func loadPersistedCaches() {
-        // Discard stale v1 durations once so every song gets accurately re-measured.
-        UserDefaults.standard.removeObject(forKey: legacyDurationsKey)
+        // Discard stale v1/v2 durations once so every song gets accurately re-measured.
+        for key in legacyDurationKeys {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
 
         if let dict = UserDefaults.standard.dictionary(forKey: coverAttemptsKey) as? [String: Double] {
             coverAttempts = dict
@@ -788,35 +1209,20 @@ final class AudioPlayerManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                 var embeddedArtData: Data?
 
                 if isNative {
-                    // Isolated scanner asset — PreferPreciseDurationAndTimingKey stays off playback AVPlayer.
-                    let asset = AVURLAsset(
-                        url: track.url,
-                        options: [AVURLAssetPreferPreciseDurationAndTimingKey: true]
-                    )
-
-                    if let cmDuration = try? await asset.load(.duration), cmDuration.isNumeric {
-                        let secs = cmDuration.seconds
-                        if secs.isFinite && secs >= 1.0 && secs < 43_200.0 {
-                            parsedDuration = secs
-                            parsedDurationSource = .preciseAsset
-                        }
+                    if let measured = await ExactDurationScanner.measureDuration(
+                        for: track.url,
+                        fileExtension: ext,
+                        isAudioOnly: isAudioOnly
+                    ) {
+                        parsedDuration = measured.seconds
+                        parsedDurationSource = measured.source
                     }
 
-                    // Frame-count fallback via AVAudioFile if AVURLAsset could not determine a valid length.
-                    if parsedDuration == nil, isAudioOnly {
-                        if let audioFile = try? AVAudioFile(forReading: track.url) {
-                            let sr = audioFile.processingFormat.sampleRate
-                            if sr > 0 && audioFile.length > 0 {
-                                let secs = Double(audioFile.length) / sr
-                                if secs.isFinite && secs >= 1.0 && secs < 43_200.0 {
-                                    parsedDuration = secs
-                                    parsedDurationSource = .avAudioFile
-                                }
-                            }
-                        }
-                    }
+                    if Task.isCancelled { break }
 
-                    if let items = try? await asset.load(.commonMetadata) {
+                    // Separate clean asset for tags/artwork so metadata loading never triggers header-based duration quirks.
+                    let metaAsset = AVURLAsset(url: track.url)
+                    if let items = try? await metaAsset.load(.commonMetadata) {
                         let titleItem = AVMetadataItem.metadataItems(from: items, filteredByIdentifier: .commonIdentifierTitle).first
                         let artistItem = AVMetadataItem.metadataItems(from: items, filteredByIdentifier: .commonIdentifierArtist).first
                         let artworkItem = AVMetadataItem.metadataItems(from: items, filteredByIdentifier: .commonIdentifierArtwork).first
