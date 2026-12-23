@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 import Combine
 import AVFoundation
 import CoreMedia
@@ -14,11 +15,20 @@ private struct PersistedDeckState: Codable {
 
 private enum ActiveEngine {
     case none
+    case avAudioPlayer
     case avFoundation
     case vlc
 }
 
-final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelegate {
+private enum DurationSource: Int {
+    case vlc = 1
+    case avPlayer = 2
+    case avAudioPlayer = 3
+    case avAudioFile = 4
+    case preciseAsset = 5
+}
+
+final class AudioPlayerManager: NSObject, ObservableObject, AVAudioPlayerDelegate, VLCMediaPlayerDelegate {
     @Published var tracks: [Track] = []
     @Published var shuffleQueue: [String] = []
     @Published var currentIndex: Int = 0
@@ -31,12 +41,24 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
     @Published var isFetchingCovers: Bool = false
     @Published var pendingCoverCount: Int = 0
     @Published var statusMessage: String?
+    @Published var playbackDiagnostic: String = ""
+    @Published var filenameOrder: FilenameOrder = .titleDashArtist
 
-    // Hybrid playback: native AVPlayer first, fresh VLCMediaPlayer fallback per track.
-    private let nativeExtensions: Set<String> = [
-        "mp3", "m4a", "aac", "wav", "aiff", "aif", "caf", "alac", "flac", "mp4", "m4v", "mov"
+    // 3-tier offline playback:
+    // 1) AVAudioPlayer for local audio files (instant, zero buffering stall)
+    // 2) Clean AVPlayer (no PreferPreciseDurationAndTimingKey) for video containers or AVAudioPlayer fallback
+    // 3) Fresh VLCMediaPlayer per track for Opus/OGG/WMA/MKV or any fallback
+    private let audioPlayerExtensions: Set<String> = [
+        "mp3", "m4a", "m4b", "m4r", "aac", "wav", "wave",
+        "aiff", "aif", "aifc", "caf", "alac", "flac"
     ]
+    private let avPlayerOnlyExtensions: Set<String> = [
+        "mp4", "m4v", "mov"
+    ]
+    private lazy var nativeExtensions: Set<String> = audioPlayerExtensions.union(avPlayerOnlyExtensions)
+
     private var activeEngine: ActiveEngine = .none
+    private var avAudioPlayer: AVAudioPlayer?
     private var avPlayer: AVPlayer?
     private var avItemStatusObs: NSKeyValueObservation?
     private var avEndObserver: NSObjectProtocol?
@@ -44,7 +66,11 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
     private var vlcPlayer: VLCMediaPlayer?
 
     private var playbackGeneration: Int = 0
+    private var didRetryAVAudioPlayer = false
+    private var didTryAVPlayerFallbackForCurrentTrack = false
     private var didTryVLCFallbackForCurrentTrack = false
+    private var lastPlaybackFailureReason: String?
+
     private var progressTimer: Timer?
     private var playStartDate: Date = .distantPast
     private var lastSeekDate: Date = .distantPast
@@ -52,10 +78,18 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
     private var shouldResumeAfterInterruption = false
     private var lastPlayedID: String?
 
+    private var vlcPendingDurationTrackID: String?
+    private var vlcPendingDurationCandidate: Double?
+
     private let stateKey = "deckplay_deck_state_v1"
-    // Bumped to v2 to automatically clear old 14-day false misses from MusicBrainz 503s.
+    // Bumped to v2 to clear old false misses from MusicBrainz 503s.
     private let coverAttemptsKey = "deckplay_cover_attempts_v2"
-    private let durationsKey = "deckplay_durations_v1"
+    private let legacyDurationsKey = "deckplay_durations_v1"
+    // Bumped to v2 to discard inaccurate VBR/opening duration estimates cached by v1.
+    private let durationsKey = "deckplay_durations_v2"
+    private let durationSourcesKey = "deckplay_duration_sources_v2"
+    private let metadataOverridesKey = "deckplay_metadata_overrides_v1"
+    private let filenameOrderKey = "deckplay_filename_order_v1"
     private let coverRetryInterval: TimeInterval = 86_400
 
     private let disconnectOutputPorts: Set<AVAudioSession.Port> = [
@@ -68,12 +102,15 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
         .carAudio
     ]
 
+    private var durationSourceMap: [String: Int] = [:]
+    private var metadataOverrides: [String: TrackMetadataOverride] = [:]
     private var coverAttempts: [String: Double] = [:]
     private var coverFetchQueue: [String] = []
     private var queuedCoverIDs: Set<String> = []
     private var coverFetchTask: Task<Void, Never>?
     private var coverLoopGeneration: Int = 0
     private var metadataTask: Task<Void, Never>?
+    private var metadataScanGeneration: Int = 0
     private lazy var fallbackLockScreenArtwork: UIImage = DeckCardPlaceholderRenderer.makeImage(size: 512)
 
     private var lastReportedDuration: Double = -1
@@ -120,9 +157,15 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
         avItemStatusObs?.invalidate()
         if let obs = avEndObserver { NotificationCenter.default.removeObserver(obs) }
         if let obs = avFailObserver { NotificationCenter.default.removeObserver(obs) }
+        avAudioPlayer?.delegate = nil
+        avAudioPlayer?.stop()
         avPlayer?.pause()
         vlcPlayer?.delegate = nil
         vlcPlayer?.stop()
+    }
+
+    private func isValidDuration(_ secs: Double) -> Bool {
+        secs.isFinite && secs >= 1.0 && secs < 43_200.0
     }
 
     // MARK: - Audio Session, Route Disconnect & Lock Screen / AirPods Controls
@@ -130,11 +173,13 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
     private func configureAudioSession() {
         do {
             let session = AVAudioSession.sharedInstance()
-            if session.category != .playback {
-                try session.setCategory(.playback, mode: .default)
+            if session.category != .playback || session.mode != .default || !session.categoryOptions.isEmpty {
+                try session.setCategory(.playback, mode: .default, options: [])
             }
             try session.setActive(true)
         } catch {
+            let nsErr = error as NSError
+            playbackDiagnostic = "Session error (\(nsErr.code))"
             statusMessage = "Audio session error: \(error.localizedDescription)"
         }
     }
@@ -156,6 +201,36 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
             name: AVAudioSession.interruptionNotification,
             object: session
         )
+
+        center.addObserver(
+            self,
+            selector: #selector(handleAppDidBecomeActive),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil
+        )
+    }
+
+    @objc private func handleAppDidBecomeActive() {
+        guard activeEngine != .none else { return }
+        configureAudioSession()
+        guard isPlaying else { return }
+
+        switch activeEngine {
+        case .avAudioPlayer:
+            if let p = avAudioPlayer, !p.isPlaying {
+                p.play()
+            }
+        case .avFoundation:
+            if let p = avPlayer, p.rate == 0 {
+                p.play()
+            }
+        case .vlc:
+            if let p = vlcPlayer, !p.isPlaying, p.state == .paused {
+                p.play()
+            }
+        case .none:
+            break
+        }
     }
 
     @objc private func handleAudioRouteChange(_ notification: Notification) {
@@ -287,7 +362,7 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0
         ]
 
-        if duration > 0 {
+        if isValidDuration(duration) {
             info[MPMediaItemPropertyPlaybackDuration] = duration
         }
 
@@ -307,11 +382,25 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
     // MARK: - Persistence Helpers
 
     private func loadPersistedCaches() {
+        // Discard stale v1 durations once so every song gets accurately re-measured.
+        UserDefaults.standard.removeObject(forKey: legacyDurationsKey)
+
         if let dict = UserDefaults.standard.dictionary(forKey: coverAttemptsKey) as? [String: Double] {
             coverAttempts = dict
         }
         if let savedDurs = UserDefaults.standard.dictionary(forKey: durationsKey) as? [String: Double] {
-            durationMap = savedDurs.filter { $0.value.isFinite && $0.value > 0 }
+            durationMap = savedDurs.filter { isValidDuration($0.value) }
+        }
+        if let savedSources = UserDefaults.standard.dictionary(forKey: durationSourcesKey) as? [String: Int] {
+            durationSourceMap = savedSources.filter { durationMap[$0.key] != nil }
+        }
+        if let rawOrder = UserDefaults.standard.string(forKey: filenameOrderKey),
+           let order = FilenameOrder(rawValue: rawOrder) {
+            filenameOrder = order
+        }
+        if let data = UserDefaults.standard.data(forKey: metadataOverridesKey),
+           let decoded = try? JSONDecoder().decode([String: TrackMetadataOverride].self, from: data) {
+            metadataOverrides = decoded
         }
     }
 
@@ -321,6 +410,13 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
 
     private func saveDurations() {
         UserDefaults.standard.set(durationMap, forKey: durationsKey)
+        UserDefaults.standard.set(durationSourceMap, forKey: durationSourcesKey)
+    }
+
+    private func saveMetadataOverrides() {
+        if let data = try? JSONEncoder().encode(metadataOverrides) {
+            UserDefaults.standard.set(data, forKey: metadataOverridesKey)
+        }
     }
 
     private func loadStateAndScan() {
@@ -342,6 +438,109 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
         if let data = try? JSONEncoder().encode(state) {
             UserDefaults.standard.set(data, forKey: stateKey)
         }
+    }
+
+    // MARK: - Title / Artist Correction Controls
+
+    func hasMetadataOverride(for trackID: String) -> Bool {
+        metadataOverrides[trackID] != nil
+    }
+
+    func setFilenameOrder(_ newOrder: FilenameOrder) {
+        guard filenameOrder != newOrder else { return }
+        filenameOrder = newOrder
+        UserDefaults.standard.set(newOrder.rawValue, forKey: filenameOrderKey)
+
+        // Re-parse tracks without manual overrides; embedded ID3 tags will still win in scan.
+        tracks = tracks.map { track in
+            if let override = metadataOverrides[track.id] {
+                var copy = track
+                copy.title = override.title
+                copy.artist = override.artist
+                return copy
+            }
+            return Track.fallback(forFileName: track.id, order: newOrder)
+        }
+
+        // Retry covers only for songs that don't have one yet.
+        for track in tracks where artworkMap[track.id] == nil {
+            coverAttempts.removeValue(forKey: track.id)
+        }
+        saveCoverAttempts()
+
+        updateNowPlayingInfo()
+        startSequentialMetadataScan(for: tracks)
+        statusMessage = "Filename format set to \"\(newOrder.displayName)\"."
+    }
+
+    func swapTitleAndArtist(for track: Track, refetchCover: Bool = false) {
+        guard let idx = tracks.firstIndex(where: { $0.id == track.id }) else { return }
+        let newTitle = tracks[idx].artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newArtist = tracks[idx].title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !newTitle.isEmpty && !newArtist.isEmpty else { return }
+
+        applyMetadataOverride(
+            trackID: track.id,
+            title: newTitle,
+            artist: newArtist,
+            refetchCover: refetchCover
+        )
+    }
+
+    func updateTrackMetadata(for track: Track, title: String, artist: String, refetchCover: Bool = false) {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty else { return }
+        let finalArtist = cleanArtist.isEmpty ? "Local Audio" : cleanArtist
+
+        applyMetadataOverride(
+            trackID: track.id,
+            title: cleanTitle,
+            artist: finalArtist,
+            refetchCover: refetchCover
+        )
+    }
+
+    private func applyMetadataOverride(
+        trackID: String,
+        title: String,
+        artist: String,
+        refetchCover: Bool
+    ) {
+        guard let idx = tracks.firstIndex(where: { $0.id == trackID }) else { return }
+        tracks[idx].title = title
+        tracks[idx].artist = artist
+        metadataOverrides[trackID] = TrackMetadataOverride(title: title, artist: artist)
+        saveMetadataOverrides()
+
+        if currentTrack?.id == trackID {
+            updateNowPlayingInfo()
+        }
+
+        if refetchCover {
+            try? FileManager.default.removeItem(at: Track.coverFileURL(for: trackID))
+            artworkMap.removeValue(forKey: trackID)
+            coverAttempts.removeValue(forKey: trackID)
+            saveCoverAttempts()
+            enqueueCoverFetch(trackID: trackID, prioritize: currentTrack?.id == trackID)
+            if currentTrack?.id == trackID {
+                updateNowPlayingInfo()
+            }
+        } else if artworkMap[trackID] == nil {
+            coverAttempts.removeValue(forKey: trackID)
+            saveCoverAttempts()
+            enqueueCoverFetch(trackID: trackID, prioritize: currentTrack?.id == trackID)
+        }
+    }
+
+    func resetTrackMetadataOverride(for track: Track) {
+        metadataOverrides.removeValue(forKey: track.id)
+        saveMetadataOverrides()
+        if let idx = tracks.firstIndex(where: { $0.id == track.id }) {
+            tracks[idx] = Track.fallback(forFileName: track.id, order: filenameOrder)
+        }
+        updateNowPlayingInfo()
+        startSequentialMetadataScan(for: tracks)
     }
 
     // MARK: - Library Scanning & Importing
@@ -382,18 +581,28 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
 
         let validSet = Set(fileNames)
         durationMap = durationMap.filter { validSet.contains($0.key) }
+        durationSourceMap = durationSourceMap.filter { validSet.contains($0.key) }
         artworkMap = artworkMap.filter { validSet.contains($0.key) }
         coverAttempts = coverAttempts.filter { validSet.contains($0.key) }
+        metadataOverrides = metadataOverrides.filter { validSet.contains($0.key) }
         saveCoverAttempts()
         saveDurations()
+        saveMetadataOverrides()
 
         let existingMap = Dictionary(uniqueKeysWithValues: tracks.map { ($0.id, $0) })
-        let updatedTracks = fileNames.map { existingMap[$0] ?? Track.fallback(forFileName: $0) }
+        let updatedTracks = fileNames.map { fileName -> Track in
+            var track = existingMap[fileName] ?? Track.fallback(forFileName: fileName, order: filenameOrder)
+            if let override = metadataOverrides[fileName] {
+                track.title = override.title
+                track.artist = override.artist
+            }
+            return track
+        }
         tracks = updatedTracks
 
         reconcileQueueWithLibrary()
 
-        // Load locally cached covers immediately without hitting disk/network decoders in parallel.
+        // Load locally cached covers immediately without hitting network decoders in parallel.
         for track in updatedTracks where artworkMap[track.id] == nil {
             let cachedURL = Track.coverFileURL(for: track.id)
             if let data = try? Data(contentsOf: cachedURL), let img = UIImage(data: data) {
@@ -500,9 +709,12 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
 
         artworkMap.removeValue(forKey: track.id)
         durationMap.removeValue(forKey: track.id)
+        durationSourceMap.removeValue(forKey: track.id)
         coverAttempts.removeValue(forKey: track.id)
+        metadataOverrides.removeValue(forKey: track.id)
         saveCoverAttempts()
         saveDurations()
+        saveMetadataOverrides()
 
         coverFetchQueue.removeAll { $0 == track.id }
         queuedCoverIDs.remove(track.id)
@@ -544,16 +756,21 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
 
     private func startSequentialMetadataScan(for allTracks: [Track]) {
         metadataTask?.cancel()
+        metadataScanGeneration &+= 1
+        let scanGen = metadataScanGeneration
 
-        // Put the active track first so its duration & tags resolve immediately.
-        let currentID = currentTrack?.id
-        let ordered = allTracks.sorted { a, b in
-            if a.id == currentID { return true }
-            if b.id == currentID { return false }
-            return false
+        // Put the active track first safely (valid strict ordering, no comparator bug).
+        let ordered: [Track]
+        if let currentID = currentTrack?.id,
+           let current = allTracks.first(where: { $0.id == currentID }) {
+            ordered = [current] + allTracks.filter { $0.id != currentID }
+        } else {
+            ordered = allTracks
         }
 
         let nativeExts = nativeExtensions
+        let audioExts = audioPlayerExtensions
+
         metadataTask = Task { [weak self] in
             var unsavedDurationUpdates = 0
 
@@ -562,23 +779,40 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
 
                 let ext = track.fileExtension.lowercased()
                 let isNative = nativeExts.contains(ext)
+                let isAudioOnly = audioExts.contains(ext)
 
                 var parsedDuration: Double?
+                var parsedDurationSource: DurationSource?
                 var embeddedTitle: String?
                 var embeddedArtist: String?
                 var embeddedArtData: Data?
 
                 if isNative {
-                    // PreferPreciseDurationAndTimingKey avoids rough VBR bitrate estimates on MP3s.
+                    // Isolated scanner asset — PreferPreciseDurationAndTimingKey stays off playback AVPlayer.
                     let asset = AVURLAsset(
                         url: track.url,
                         options: [AVURLAssetPreferPreciseDurationAndTimingKey: true]
                     )
 
-                    if let cmDuration = try? await asset.load(.duration) {
+                    if let cmDuration = try? await asset.load(.duration), cmDuration.isNumeric {
                         let secs = cmDuration.seconds
-                        if secs.isFinite && secs > 0 {
+                        if secs.isFinite && secs >= 1.0 && secs < 43_200.0 {
                             parsedDuration = secs
+                            parsedDurationSource = .preciseAsset
+                        }
+                    }
+
+                    // Frame-count fallback via AVAudioFile if AVURLAsset could not determine a valid length.
+                    if parsedDuration == nil, isAudioOnly {
+                        if let audioFile = try? AVAudioFile(forReading: track.url) {
+                            let sr = audioFile.processingFormat.sampleRate
+                            if sr > 0 && audioFile.length > 0 {
+                                let secs = Double(audioFile.length) / sr
+                                if secs.isFinite && secs >= 1.0 && secs < 43_200.0 {
+                                    parsedDuration = secs
+                                    parsedDurationSource = .avAudioFile
+                                }
+                            }
                         }
                     }
 
@@ -593,30 +827,29 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
                     }
                 }
 
+                if Task.isCancelled { break }
+
                 let finalDuration = parsedDuration
+                let finalDurationSource = parsedDurationSource
                 let finalTitle = embeddedTitle
                 let finalArtist = embeddedArtist
                 let finalArtData = embeddedArtData
                 let trackID = track.id
 
                 let updatedDuration = await MainActor.run { [weak self] () -> Bool in
-                    guard let self else { return false }
+                    guard let self, self.metadataScanGeneration == scanGen else { return false }
                     var didUpdateDur = false
                     var changedCurrent = false
 
-                    if let secs = finalDuration {
-                        let existing = self.durationMap[trackID]
-                        if existing == nil || abs((existing ?? 0) - secs) > 1.0 {
-                            self.durationMap[trackID] = secs
-                            didUpdateDur = true
-                        }
-                        if self.currentTrack?.id == trackID && abs(self.duration - secs) > 1.0 {
-                            self.duration = secs
+                    if let secs = finalDuration, let src = finalDurationSource {
+                        didUpdateDur = self.applyDuration(secs, for: trackID, source: src, saveImmediately: false)
+                        if didUpdateDur && self.currentTrack?.id == trackID {
                             changedCurrent = true
                         }
                     }
 
-                    if let idx = self.tracks.firstIndex(where: { $0.id == trackID }) {
+                    if let idx = self.tracks.firstIndex(where: { $0.id == trackID }),
+                       self.metadataOverrides[trackID] == nil {
                         let cleanTitle = finalTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                         let cleanArtist = finalArtist?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                         let artistIsGeneric = cleanArtist.isEmpty ||
@@ -625,7 +858,11 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
 
                         if !cleanTitle.isEmpty {
                             if artistIsGeneric && (cleanTitle.contains(" - ") || cleanTitle.contains(" – ") || cleanTitle.contains(" — ")) {
-                                let split = Track.parseDisplayMetadata(from: cleanTitle, defaultArtist: self.tracks[idx].artist)
+                                let split = Track.parseDisplayMetadata(
+                                    from: cleanTitle,
+                                    defaultArtist: self.tracks[idx].artist,
+                                    order: self.filenameOrder
+                                )
                                 self.tracks[idx].title = split.title
                                 self.tracks[idx].artist = split.artist
                             } else {
@@ -662,7 +899,10 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
                 if updatedDuration {
                     unsavedDurationUpdates += 1
                     if unsavedDurationUpdates >= 10 {
-                        await MainActor.run { [weak self] in self?.saveDurations() }
+                        await MainActor.run { [weak self] in
+                            guard let self, self.metadataScanGeneration == scanGen else { return }
+                            self.saveDurations()
+                        }
                         unsavedDurationUpdates = 0
                     }
                 }
@@ -671,9 +911,51 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
             }
 
             if unsavedDurationUpdates > 0 {
-                await MainActor.run { [weak self] in self?.saveDurations() }
+                await MainActor.run { [weak self] in
+                    guard let self, self.metadataScanGeneration == scanGen else { return }
+                    self.saveDurations()
+                }
             }
         }
+    }
+
+    @discardableResult
+    private func applyDuration(
+        _ secs: Double,
+        for trackID: String,
+        source: DurationSource,
+        saveImmediately: Bool = true
+    ) -> Bool {
+        guard isValidDuration(secs) else { return false }
+
+        let existing = durationMap[trackID]
+        let existingSourceRaw = durationSourceMap[trackID] ?? 0
+        let playedPastExisting = (currentTrack?.id == trackID && existing != nil && currentTime > (existing ?? 0) + 1.0 && secs > currentTime)
+
+        var shouldUpdate = false
+        if existing == nil {
+            shouldUpdate = true
+        } else if source.rawValue > existingSourceRaw {
+            shouldUpdate = true
+        } else if source.rawValue == existingSourceRaw, abs((existing ?? 0) - secs) > 0.5 {
+            shouldUpdate = true
+        } else if playedPastExisting {
+            shouldUpdate = true
+        }
+
+        if shouldUpdate {
+            durationMap[trackID] = secs
+            durationSourceMap[trackID] = max(source.rawValue, playedPastExisting ? source.rawValue : existingSourceRaw)
+            if saveImmediately {
+                saveDurations()
+            }
+        }
+
+        if currentTrack?.id == trackID, let resolved = durationMap[trackID], abs(duration - resolved) > 0.5 {
+            duration = resolved
+        }
+
+        return shouldUpdate
     }
 
     func retryMissingCovers() {
@@ -739,18 +1021,19 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
                 guard let self else { break }
 
                 let nextPayload: (id: String, title: String, artist: String, destURL: URL)? = await MainActor.run {
-                    guard !self.coverFetchQueue.isEmpty else { return nil }
-                    let nextID = self.coverFetchQueue.removeFirst()
-                    self.pendingCoverCount = self.coverFetchQueue.count
-                    guard self.artworkMap[nextID] == nil, let track = self.trackMap[nextID] else {
-                        self.queuedCoverIDs.remove(nextID)
-                        return ("", "", "", URL(fileURLWithPath: "/"))
+                    while !self.coverFetchQueue.isEmpty {
+                        let nextID = self.coverFetchQueue.removeFirst()
+                        self.pendingCoverCount = self.coverFetchQueue.count
+                        guard self.artworkMap[nextID] == nil, let track = self.trackMap[nextID] else {
+                            self.queuedCoverIDs.remove(nextID)
+                            continue
+                        }
+                        return (track.id, track.title, track.artist, Track.coverFileURL(for: track.id))
                     }
-                    return (track.id, track.title, track.artist, Track.coverFileURL(for: track.id))
+                    return nil
                 }
 
                 guard let payload = nextPayload else { break }
-                if payload.id.isEmpty { continue }
 
                 let outcome = await CoverArtFetcher.shared.fetchAndCacheCover(
                     title: payload.title,
@@ -868,7 +1151,7 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
         statusMessage = "Remaining \(others.count) tracks reshuffled."
     }
 
-    // MARK: - Playback Controls (Hybrid AVPlayer + Fresh VLCKit Fallback)
+    // MARK: - Playback Controls (AVAudioPlayer → Clean AVPlayer → Fresh VLCKit)
 
     func playTrackFromLibrary(_ track: Track) {
         if let idx = shuffleQueue.firstIndex(of: track.id) {
@@ -898,6 +1181,12 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
             avFailObserver = nil
         }
 
+        if let oldAudio = avAudioPlayer {
+            oldAudio.delegate = nil
+            oldAudio.stop()
+            avAudioPlayer = nil
+        }
+
         avPlayer?.pause()
         avPlayer?.replaceCurrentItem(with: nil)
         avPlayer = nil
@@ -918,14 +1207,29 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
         guard FileManager.default.fileExists(atPath: track.url.path) else {
             teardownPlayers()
             isPlaying = false
+            playbackDiagnostic = "File missing"
             statusMessage = "File not found on disk: \"\(track.id)\". Try Library → ••• → Rescan Library."
+            updateNowPlayingInfo()
+            return
+        }
+
+        if let fileSize = Track.fileSizeBytes(at: track.url), fileSize == 0 {
+            teardownPlayers()
+            isPlaying = false
+            playbackDiagnostic = "Empty file (0 B)"
+            statusMessage = "This file is empty (0 bytes) and cannot be played: \"\(track.id)\"."
             updateNowPlayingInfo()
             return
         }
 
         shouldResumeAfterInterruption = false
         didAdvanceForCurrentTrack = false
+        didRetryAVAudioPlayer = false
+        didTryAVPlayerFallbackForCurrentTrack = false
         didTryVLCFallbackForCurrentTrack = false
+        lastPlaybackFailureReason = nil
+        vlcPendingDurationTrackID = nil
+        vlcPendingDurationCandidate = nil
         playStartDate = Date()
         lastSeekDate = .distantPast
         playbackGeneration &+= 1
@@ -941,9 +1245,13 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
         configureAudioSession()
 
         let ext = track.fileExtension.lowercased()
-        if nativeExtensions.contains(ext) {
+        if audioPlayerExtensions.contains(ext) {
+            startWithAVAudioPlayer(track: track, generation: gen)
+        } else if avPlayerOnlyExtensions.contains(ext) {
+            didTryAVPlayerFallbackForCurrentTrack = true
             startWithAVPlayer(track: track, generation: gen)
         } else {
+            didTryAVPlayerFallbackForCurrentTrack = true
             startWithVLC(track: track, generation: gen)
         }
 
@@ -955,36 +1263,108 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
         }
     }
 
+    private func startWithAVAudioPlayer(track: Track, generation gen: Int) {
+        guard playbackGeneration == gen else { return }
+
+        do {
+            let player = try AVAudioPlayer(contentsOf: track.url)
+            player.delegate = self
+            player.volume = 1.0
+            player.enableRate = false
+
+            guard player.prepareToPlay() else {
+                fallbackAfterAudioEngineFailure(
+                    track: track,
+                    generation: gen,
+                    reason: "AVAudioPlayer prepareToPlay failed"
+                )
+                return
+            }
+
+            if !player.play() {
+                configureAudioSession()
+                guard player.play() else {
+                    fallbackAfterAudioEngineFailure(
+                        track: track,
+                        generation: gen,
+                        reason: "AVAudioPlayer play() returned false"
+                    )
+                    return
+                }
+            }
+
+            avAudioPlayer = player
+            activeEngine = .avAudioPlayer
+            isPlaying = true
+            playStartDate = Date()
+            playbackDiagnostic = "AVAudioPlayer • \(track.fileExtension)"
+
+            if isValidDuration(player.duration) {
+                applyDuration(player.duration, for: track.id, source: .avAudioPlayer)
+            }
+        } catch {
+            fallbackAfterAudioEngineFailure(
+                track: track,
+                generation: gen,
+                reason: error.localizedDescription
+            )
+        }
+    }
+
+    private func fallbackAfterAudioEngineFailure(track: Track, generation gen: Int, reason: String) {
+        guard playbackGeneration == gen else { return }
+        lastPlaybackFailureReason = reason
+        teardownPlayers()
+
+        if !didTryAVPlayerFallbackForCurrentTrack {
+            didTryAVPlayerFallbackForCurrentTrack = true
+            startWithAVPlayer(track: track, generation: gen)
+        } else if !didTryVLCFallbackForCurrentTrack {
+            didTryVLCFallbackForCurrentTrack = true
+            startWithVLC(track: track, generation: gen)
+        } else {
+            isPlaying = false
+            playbackDiagnostic = "Failed: \(reason)"
+            statusMessage = "Unable to play \"\(track.id)\": \(reason)"
+            updateNowPlayingInfo()
+        }
+    }
+
     private func startWithAVPlayer(track: Track, generation gen: Int) {
-        let asset = AVURLAsset(
-            url: track.url,
-            options: [AVURLAssetPreferPreciseDurationAndTimingKey: true]
-        )
-        let item = AVPlayerItem(asset: asset)
+        guard playbackGeneration == gen else { return }
+
+        // Clean AVPlayerItem(url:) without PreferPreciseDurationAndTimingKey avoids silent MP3 stalls.
+        let item = AVPlayerItem(url: track.url)
         let player = AVPlayer(playerItem: item)
         player.automaticallyWaitsToMinimizeStalling = false
+        player.isMuted = false
+        player.volume = 1.0
 
         avItemStatusObs = item.observe(\.status, options: [.new, .initial]) { [weak self] observedItem, _ in
             let status = observedItem.status
-            let secs = observedItem.duration.seconds
+            let isNumeric = observedItem.duration.isNumeric
+            let secs = isNumeric ? observedItem.duration.seconds : 0
             let errText = observedItem.error?.localizedDescription
 
             DispatchQueue.main.async {
                 guard let self, self.playbackGeneration == gen else { return }
                 switch status {
                 case .readyToPlay:
-                    if secs.isFinite && secs > 0 {
-                        self.recordVerifiedDuration(secs, for: track.id)
+                    self.playbackDiagnostic = "AVPlayer • \(track.fileExtension)"
+                    if isNumeric && self.isValidDuration(secs) {
+                        self.applyDuration(secs, for: track.id, source: .avPlayer)
                     }
                     self.updateNowPlayingInfo()
                 case .failed:
+                    let combined = errText ?? self.lastPlaybackFailureReason ?? "unsupported format"
                     if !self.didTryVLCFallbackForCurrentTrack {
                         self.didTryVLCFallbackForCurrentTrack = true
                         self.teardownPlayers()
                         self.startWithVLC(track: track, generation: gen)
                     } else {
                         self.isPlaying = false
-                        self.statusMessage = "Unable to play \"\(track.id)\": \(errText ?? "unsupported format")"
+                        self.playbackDiagnostic = "Failed: \(combined)"
+                        self.statusMessage = "Unable to play \"\(track.id)\": \(combined)"
                         self.updateNowPlayingInfo()
                     }
                 default:
@@ -1008,20 +1388,24 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
             queue: .main
         ) { [weak self] note in
             guard let self, self.playbackGeneration == gen else { return }
+            let err = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription
             if !self.didTryVLCFallbackForCurrentTrack {
                 self.didTryVLCFallbackForCurrentTrack = true
                 self.teardownPlayers()
                 self.startWithVLC(track: track, generation: gen)
             } else {
                 self.isPlaying = false
-                let err = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription
-                self.statusMessage = "Playback stopped for \"\(track.id)\": \(err ?? "decode error")"
+                let msg = err ?? "decode error"
+                self.playbackDiagnostic = "Failed: \(msg)"
+                self.statusMessage = "Playback stopped for \"\(track.id)\": \(msg)"
                 self.updateNowPlayingInfo()
             }
         }
 
         avPlayer = player
         activeEngine = .avFoundation
+        playStartDate = Date()
+        playbackDiagnostic = "AVPlayer • \(track.fileExtension) (loading…)"
         player.play()
         isPlaying = true
     }
@@ -1037,20 +1421,12 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
         vlcPlayer = player
         activeEngine = .vlc
         didTryVLCFallbackForCurrentTrack = true
+        vlcPendingDurationTrackID = nil
+        vlcPendingDurationCandidate = nil
+        playStartDate = Date()
+        playbackDiagnostic = "VLC • \(track.fileExtension) (opening…)"
         player.play()
         isPlaying = true
-    }
-
-    private func recordVerifiedDuration(_ secs: Double, for trackID: String) {
-        guard secs.isFinite && secs > 0 else { return }
-        let existing = durationMap[trackID]
-        if existing == nil || abs((existing ?? 0) - secs) > 1.0 {
-            durationMap[trackID] = secs
-            saveDurations()
-        }
-        if currentTrack?.id == trackID && abs(duration - secs) > 0.5 {
-            duration = secs
-        }
     }
 
     func togglePlayPause() {
@@ -1068,6 +1444,8 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
     func pause() {
         shouldResumeAfterInterruption = false
         switch activeEngine {
+        case .avAudioPlayer:
+            avAudioPlayer?.pause()
         case .avFoundation:
             avPlayer?.pause()
         case .vlc:
@@ -1087,7 +1465,27 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
         shouldResumeAfterInterruption = false
         configureAudioSession()
         switch activeEngine {
+        case .avAudioPlayer:
+            guard let p = avAudioPlayer else {
+                if !tracks.isEmpty { playCurrentIndex() }
+                return
+            }
+            if !p.play() {
+                configureAudioSession()
+                if !p.play() {
+                    if let track = currentTrack {
+                        fallbackAfterAudioEngineFailure(
+                            track: track,
+                            generation: playbackGeneration,
+                            reason: "AVAudioPlayer resume failed"
+                        )
+                    }
+                    return
+                }
+            }
         case .avFoundation:
+            avPlayer?.volume = 1.0
+            avPlayer?.isMuted = false
             avPlayer?.play()
         case .vlc:
             vlcPlayer?.play()
@@ -1105,6 +1503,7 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
         isPlaying = false
         currentTime = 0
         duration = 0
+        playbackDiagnostic = ""
         updateNowPlayingInfo()
     }
 
@@ -1138,6 +1537,13 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
         lastSeekDate = Date()
 
         switch activeEngine {
+        case .avAudioPlayer:
+            if let player = avAudioPlayer {
+                let target = isValidDuration(player.duration)
+                    ? min(clamped, max(player.duration - 0.1, 0))
+                    : clamped
+                player.currentTime = target
+            }
         case .avFoundation:
             let target = CMTime(seconds: clamped, preferredTimescale: 600)
             avPlayer?.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
@@ -1157,6 +1563,41 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
         nextTrack()
     }
 
+    // MARK: - AVAudioPlayerDelegate
+
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  self.activeEngine == .avAudioPlayer,
+                  player === self.avAudioPlayer else { return }
+            if flag {
+                self.handleTrackFinished()
+            } else if let track = self.currentTrack {
+                self.fallbackAfterAudioEngineFailure(
+                    track: track,
+                    generation: self.playbackGeneration,
+                    reason: "AVAudioPlayer decode interrupted"
+                )
+            }
+        }
+    }
+
+    func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        let errText = error?.localizedDescription ?? "decode error"
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  self.activeEngine == .avAudioPlayer,
+                  player === self.avAudioPlayer else { return }
+            if let track = self.currentTrack {
+                self.fallbackAfterAudioEngineFailure(
+                    track: track,
+                    generation: self.playbackGeneration,
+                    reason: errText
+                )
+            }
+        }
+    }
+
     // MARK: - Progress Polling & VLC Delegate
 
     private func startProgressTimer() {
@@ -1174,15 +1615,62 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
         var shouldUpdateNowPlaying = false
 
         switch activeEngine {
+        case .avAudioPlayer:
+            guard let player = avAudioPlayer else { return }
+            let curSec = player.currentTime
+            let lenSec = player.duration
+
+            if isValidDuration(lenSec), let tid = currentTrack?.id {
+                let prev = duration
+                applyDuration(lenSec, for: tid, source: .avAudioPlayer)
+                if abs(duration - prev) > 0.5 || abs(duration - lastReportedDuration) > 0.5 {
+                    shouldUpdateNowPlaying = true
+                }
+            }
+
+            if !recentlySought && curSec.isFinite && curSec >= 0 {
+                currentTime = duration > 0 ? min(curSec, duration) : curSec
+            }
+
+            let actuallyPlaying = player.isPlaying
+            if isPlaying && !actuallyPlaying && elapsedSinceStart > 2.0 && curSec < 0.05 {
+                if !didRetryAVAudioPlayer {
+                    didRetryAVAudioPlayer = true
+                    configureAudioSession()
+                    if player.play() {
+                        return
+                    }
+                }
+                if let track = currentTrack {
+                    fallbackAfterAudioEngineFailure(
+                        track: track,
+                        generation: playbackGeneration,
+                        reason: "AVAudioPlayer stalled at 0:00"
+                    )
+                    return
+                }
+            }
+
+            if elapsedSinceStart > 1.5 && actuallyPlaying != isPlaying {
+                isPlaying = actuallyPlaying
+                shouldUpdateNowPlaying = true
+            }
+
+            if shouldUpdateNowPlaying || currentTrack?.id != lastReportedTrackID || isPlaying != lastReportedPlaying {
+                updateNowPlayingInfo()
+            }
+
         case .avFoundation:
             guard let player = avPlayer, let item = player.currentItem else { return }
             let curSec = player.currentTime().seconds
-            let lenSec = item.duration.seconds
+            let itemReady = (item.status == .readyToPlay)
+            let isNumeric = item.duration.isNumeric
+            let lenSec = isNumeric ? item.duration.seconds : 0
 
-            if lenSec.isFinite && lenSec > 0, let tid = currentTrack?.id {
+            if itemReady && isNumeric && isValidDuration(lenSec), let tid = currentTrack?.id {
                 let prev = duration
-                recordVerifiedDuration(lenSec, for: tid)
-                if abs(lenSec - prev) > 0.5 || abs(lenSec - lastReportedDuration) > 0.5 {
+                applyDuration(lenSec, for: tid, source: .avPlayer)
+                if abs(duration - prev) > 0.5 || abs(duration - lastReportedDuration) > 0.5 {
                     shouldUpdateNowPlaying = true
                 }
             }
@@ -1192,7 +1680,27 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
             }
 
             let ratePlaying = player.rate > 0
-            if elapsedSinceStart > 1.5 && ratePlaying != isPlaying {
+
+            // Watchdog for silent AVPlayer stalls where status never switches to .failed.
+            if isPlaying && elapsedSinceStart > 3.5 && (!curSec.isFinite || curSec < 0.05) && !ratePlaying {
+                if !didTryVLCFallbackForCurrentTrack, let track = currentTrack {
+                    let gen = playbackGeneration
+                    didTryVLCFallbackForCurrentTrack = true
+                    teardownPlayers()
+                    startWithVLC(track: track, generation: gen)
+                    return
+                } else if elapsedSinceStart > 6.0 {
+                    isPlaying = false
+                    playbackDiagnostic = "AVPlayer stalled at 0:00"
+                    if let track = currentTrack {
+                        statusMessage = "Unable to play \"\(track.id)\" (stalled at 0:00)."
+                    }
+                    updateNowPlayingInfo()
+                    return
+                }
+            }
+
+            if elapsedSinceStart > 1.5 && itemReady && ratePlaying != isPlaying {
                 isPlaying = ratePlaying
                 shouldUpdateNowPlaying = true
             }
@@ -1206,30 +1714,51 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
             let rawVlcTimeMs = player.time.intValue
             let vlcTimeSec = rawVlcTimeMs > 0 ? Double(rawVlcTimeMs) / 1000.0 : 0
             let posValue = Double(player.position)
-            let posSec = (posValue.isFinite && posValue > 0 && posValue <= 1.0 && duration > 0)
+            let state = player.state
+            let hasSavedDuration = currentTrack.flatMap { durationMap[$0.id] } != nil
+            let posSec = (hasSavedDuration && posValue.isFinite && posValue > 0 && posValue <= 1.0 && duration > 0)
                 ? posValue * duration
                 : 0
             let curSec = vlcTimeSec > 0 ? vlcTimeSec : posSec
 
             let rawLenMs = player.media?.length.intValue ?? 0
             let lenSec = rawLenMs > 0 ? Double(rawLenMs) / 1000.0 : 0
-            let state = player.state
 
-            if lenSec.isFinite && lenSec > 0, let tid = currentTrack?.id {
-                let prev = duration
-                recordVerifiedDuration(lenSec, for: tid)
-                if abs(lenSec - prev) > 0.5 || abs(lenSec - lastReportedDuration) > 0.5 {
-                    shouldUpdateNowPlaying = true
+            // Confirm VLC length across two consecutive polls while actively playing/paused
+            // so transient opening/buffering estimates never poison durationMap.
+            if (state == .playing || state == .paused),
+               isValidDuration(lenSec),
+               let tid = currentTrack?.id {
+                if vlcPendingDurationTrackID == tid,
+                   let prevCand = vlcPendingDurationCandidate,
+                   abs(prevCand - lenSec) <= 1.0 {
+                    let prev = duration
+                    applyDuration(lenSec, for: tid, source: .vlc)
+                    if abs(duration - prev) > 0.5 || abs(duration - lastReportedDuration) > 0.5 {
+                        shouldUpdateNowPlaying = true
+                    }
+                } else {
+                    vlcPendingDurationTrackID = tid
+                    vlcPendingDurationCandidate = lenSec
                 }
             }
 
             if !recentlySought {
                 if curSec > 0 {
                     currentTime = duration > 0 ? min(curSec, duration) : curSec
-                } else if isPlaying && state == .playing && duration > 0 {
+                } else if isPlaying && state == .playing && hasSavedDuration && duration > 0 {
                     let estimated = lastReportedTime + Date().timeIntervalSince(lastReportedDate)
                     currentTime = min(max(currentTime, estimated), duration)
                 }
+            }
+
+            if state == .stopped && elapsedSinceStart > 2.5 && isPlaying && curSec < 0.5 {
+                isPlaying = false
+                let name = currentTrack?.id ?? "this file"
+                playbackDiagnostic = "VLC stopped at 0:00"
+                statusMessage = "Unable to play \"\(name)\" (VLC stopped without decoding audio)."
+                updateNowPlayingInfo()
+                return
             }
 
             let playerIsPlaying = player.isPlaying
@@ -1273,6 +1802,7 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
             case .playing:
                 let wasPaused = !self.isPlaying
                 self.isPlaying = true
+                self.playbackDiagnostic = "VLC • \(self.currentTrack?.fileExtension ?? "")"
                 self.syncPlaybackProgress()
                 if wasPaused {
                     self.updateNowPlayingInfo()
@@ -1284,9 +1814,15 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
                 self.handleTrackFinished()
             case .stopped:
                 let elapsedSinceStart = Date().timeIntervalSince(self.playStartDate)
-                guard elapsedSinceStart > 2.0 else { return }
+                guard elapsedSinceStart > 1.5 else { return }
                 if self.duration > 0 && self.currentTime >= self.duration - 2.0 {
                     self.handleTrackFinished()
+                } else if self.currentTime < 0.5 && self.isPlaying {
+                    self.isPlaying = false
+                    let name = self.currentTrack?.id ?? "this file"
+                    self.playbackDiagnostic = "VLC stopped at 0:00"
+                    self.statusMessage = "Unable to play \"\(name)\" (VLC stopped without decoding audio)."
+                    self.updateNowPlayingInfo()
                 } else {
                     self.isPlaying = false
                     self.updateNowPlayingInfo()
@@ -1294,6 +1830,7 @@ final class AudioPlayerManager: NSObject, ObservableObject, VLCMediaPlayerDelega
             case .error:
                 self.isPlaying = false
                 let name = self.currentTrack?.id ?? "this file"
+                self.playbackDiagnostic = "VLC decode error"
                 self.statusMessage = "Unable to decode \"\(name)\" (VLC error)."
                 self.updateNowPlayingInfo()
             default:
