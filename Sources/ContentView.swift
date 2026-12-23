@@ -1,42 +1,88 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+private enum LibrarySortOption: String, CaseIterable {
+    case title = "Title"
+    case artist = "Artist"
+    case format = "Format"
+}
+
 struct ContentView: View {
     @EnvironmentObject private var player: AudioPlayerManager
+    @State private var selectedTab = 0
     @State private var showImporter = false
+    @State private var showURLImporter = false
     @State private var searchText = ""
-    @State private var sliderValue: Double = 0
+    @State private var sortOption: LibrarySortOption = .title
 
-    var filteredTracks: [Track] {
-        if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return player.tracks
+    private var filteredTracks: [Track] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let base: [Track]
+        if query.isEmpty {
+            base = player.tracks
+        } else {
+            base = player.tracks.filter {
+                $0.title.lowercased().contains(query) ||
+                $0.artist.lowercased().contains(query) ||
+                $0.fileExtension.lowercased().contains(query)
+            }
         }
-        let q = searchText.lowercased()
-        return player.tracks.filter {
-            $0.title.lowercased().contains(q) ||
-            $0.artist.lowercased().contains(q) ||
-            $0.fileExtension.lowercased().contains(q)
+
+        switch sortOption {
+        case .title:
+            return base.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+        case .artist:
+            return base.sorted {
+                let cmp = $0.artist.localizedCaseInsensitiveCompare($1.artist)
+                if cmp == .orderedSame {
+                    return $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
+                }
+                return cmp == .orderedAscending
+            }
+        case .format:
+            return base.sorted {
+                let cmp = $0.fileExtension.localizedCaseInsensitiveCompare($1.fileExtension)
+                if cmp == .orderedSame {
+                    return $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
+                }
+                return cmp == .orderedAscending
+            }
         }
     }
 
     var body: some View {
-        TabView {
+        TabView(selection: $selectedTab) {
             playerTab
                 .tabItem {
                     Label("Player", systemImage: "play.circle.fill")
                 }
+                .tag(0)
 
             libraryTab
                 .tabItem {
                     Label("Library", systemImage: "music.note.list")
                 }
+                .tag(1)
 
             queueTab
                 .tabItem {
                     Label("Deck Queue", systemImage: "shuffle")
                 }
+                .tag(2)
+
+            YouTubeTabView()
+                .tabItem {
+                    Label("YouTube", systemImage: "play.rectangle.fill")
+                }
+                .tag(3)
         }
-        .tint(.indigo)
+        .preferredColorScheme(.dark)
+        .tint(DeckTheme.crimson)
+        .onChange(of: selectedTab) { _, newTab in
+            if newTab == 3 && player.isPlaying {
+                player.pause()
+            }
+        }
         .fileImporter(
             isPresented: $showImporter,
             allowedContentTypes: [.item],
@@ -46,7 +92,12 @@ struct ContentView: View {
                 player.importFiles(from: urls)
             }
         }
-        .alert("Notice", isPresented: Binding(
+        .sheet(isPresented: $showURLImporter) {
+            AudioURLImportSheet()
+                .environmentObject(player)
+                .preferredColorScheme(.dark)
+        }
+        .alert("DeckPlay", isPresented: Binding(
             get: { player.statusMessage != nil },
             set: { if !$0 { player.statusMessage = nil } }
         )) {
@@ -56,147 +107,251 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - Player Tab
+    // MARK: - Player Tab (Apple Music Style + Playing-Card Palette)
 
     private var playerTab: some View {
-        NavigationStack {
-            VStack(spacing: 22) {
+        GeometryReader { geo in
+            let currentImg = player.currentTrack.flatMap { player.artworkMap[$0.id] }
+            let artSide = min(max(geo.size.width - 48, 220), max(geo.size.height * 0.44, 220), 348)
+
+            ZStack {
+                DeckAmbientBackdrop(image: currentImg)
+
                 if let track = player.currentTrack {
-                    artworkView(for: track)
+                    VStack(spacing: 0) {
+                        // Subtle top header bar
+                        HStack {
+                            HStack(spacing: 6) {
+                                Image(systemName: "suit.diamond.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(DeckTheme.crimson)
+                                Text("DECKPLAY")
+                                    .font(.caption2.weight(.bold))
+                                    .tracking(2.0)
+                                    .foregroundStyle(DeckTheme.cream.opacity(0.75))
+                            }
 
-                    VStack(spacing: 6) {
-                        Text(track.title)
-                            .font(.title2.bold())
-                            .multilineTextAlignment(.center)
-                            .lineLimit(2)
+                            Spacer()
 
-                        HStack(spacing: 8) {
-                            Text(track.artist)
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                            Text(track.fileExtension)
-                                .font(.caption2.bold())
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(Color.indigo.opacity(0.18))
-                                .foregroundStyle(.indigo)
-                                .clipShape(Capsule())
+                            Button {
+                                showImporter = true
+                            } label: {
+                                Image(systemName: "plus")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(DeckTheme.cream)
+                                    .frame(width: 34, height: 34)
+                                    .background(DeckTheme.cream.opacity(0.10))
+                                    .clipShape(Circle())
+                            }
+                            .buttonStyle(.plain)
                         }
+                        .padding(.horizontal, 22)
+                        .padding(.top, 10)
 
-                        Text("Card \(player.currentIndex + 1) of \(player.shuffleQueue.count) in this cycle")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal)
+                        Spacer(minLength: 14)
 
-                    VStack(spacing: 4) {
-                        Slider(
-                            value: Binding(
-                                get: { player.isSeeking ? sliderValue : player.currentTime },
-                                set: { newVal in
-                                    sliderValue = newVal
-                                    player.isSeeking = true
+                        // Hero artwork with spring scale animation when paused/playing
+                        TrackArtworkView(
+                            image: currentImg,
+                            cornerRadius: 20
+                        )
+                        .frame(width: artSide, height: artSide)
+                        .scaleEffect(player.isPlaying ? 1.0 : 0.90)
+                        .shadow(color: .black.opacity(player.isPlaying ? 0.55 : 0.30), radius: player.isPlaying ? 26 : 12, y: player.isPlaying ? 14 : 6)
+                        .animation(.spring(response: 0.42, dampingFraction: 0.72), value: player.isPlaying)
+
+                        Spacer(minLength: 22)
+
+                        // Left-aligned Apple Music-style title, artist & subtle deck badges
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(alignment: .top, spacing: 10) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(track.title)
+                                        .font(.title2.bold())
+                                        .foregroundStyle(DeckTheme.cream)
+                                        .lineLimit(2)
+
+                                    Text(track.artist)
+                                        .font(.title3.weight(.medium))
+                                        .foregroundStyle(DeckTheme.creamMuted)
+                                        .lineLimit(1)
                                 }
-                            ),
-                            in: 0...max(player.duration, 1),
-                            onEditingChanged: { editing in
-                                if !editing {
-                                    player.seek(to: sliderValue)
-                                    player.isSeeking = false
+
+                                Spacer(minLength: 8)
+
+                                Text(track.fileExtension)
+                                    .font(.caption2.bold())
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(DeckTheme.crimson.opacity(0.20))
+                                    .foregroundStyle(DeckTheme.crimsonSoft)
+                                    .overlay {
+                                        Capsule().strokeBorder(DeckTheme.crimson.opacity(0.35), lineWidth: 0.7)
+                                    }
+                                    .clipShape(Capsule())
+                                    .padding(.top, 4)
+                            }
+
+                            HStack(spacing: 6) {
+                                Image(systemName: "rectangle.stack.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(DeckTheme.crimsonSoft)
+                                Text("Card \(player.currentIndex + 1) of \(player.shuffleQueue.count)")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(DeckTheme.creamMuted)
+                                if player.isFetchingCovers && currentImg == nil {
+                                    Text("• Finding cover…")
+                                        .font(.caption)
+                                        .foregroundStyle(DeckTheme.creamMuted.opacity(0.8))
                                 }
                             }
+                            .padding(.top, 2)
+                        }
+                        .padding(.horizontal, 24)
+
+                        // Interactive Apple Music-style scrubber
+                        DeckProgressBar(
+                            currentTime: player.currentTime,
+                            duration: player.duration,
+                            onSeekStart: { player.isSeeking = true },
+                            onSeekCommit: { target in
+                                player.seek(to: target)
+                                player.isSeeking = false
+                            }
                         )
-                        HStack {
-                            Text(formatTime(player.isSeeking ? sliderValue : player.currentTime))
+                        .padding(.horizontal, 24)
+                        .padding(.top, 18)
+
+                        // Main playback transport controls
+                        HStack(spacing: 42) {
+                            Button {
+                                player.previousTrack()
+                            } label: {
+                                Image(systemName: "backward.fill")
+                                    .font(.system(size: 30, weight: .semibold))
+                                    .foregroundStyle(DeckTheme.cream)
+                                    .frame(width: 52, height: 52)
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                player.togglePlayPause()
+                            } label: {
+                                ZStack {
+                                    Circle()
+                                        .fill(DeckTheme.cream)
+                                        .frame(width: 72, height: 72)
+                                        .shadow(color: DeckTheme.crimson.opacity(0.30), radius: 14, y: 6)
+
+                                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                                        .font(.system(size: 28, weight: .bold))
+                                        .foregroundStyle(DeckTheme.navyBg)
+                                        .offset(x: player.isPlaying ? 0 : 2)
+                                }
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                player.nextTrack()
+                            } label: {
+                                Image(systemName: "forward.fill")
+                                    .font(.system(size: 30, weight: .semibold))
+                                    .foregroundStyle(DeckTheme.cream)
+                                    .frame(width: 52, height: 52)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.top, 18)
+
+                        Spacer(minLength: 16)
+
+                        // Bottom utility pill row (Shuffle Deck, Reshuffle Remaining, AirPods/AirPlay)
+                        HStack(spacing: 14) {
+                            Button {
+                                player.dealNewShuffleAndPlay()
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "shuffle")
+                                    Text("New Deck")
+                                }
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(DeckTheme.cream)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 9)
+                                .background(DeckTheme.cream.opacity(0.11))
+                                .overlay {
+                                    Capsule().strokeBorder(DeckTheme.cardBorder, lineWidth: 0.7)
+                                }
+                                .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                player.reshuffleRemaining()
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "arrow.triangle.2.circlepath")
+                                    Text("Reshuffle")
+                                }
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(DeckTheme.cream)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 9)
+                                .background(DeckTheme.cream.opacity(0.11))
+                                .overlay {
+                                    Capsule().strokeBorder(DeckTheme.cardBorder, lineWidth: 0.7)
+                                }
+                                .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+
                             Spacer()
-                            Text(formatTime(player.duration))
+
+                            AirPlayRoutePicker()
+                                .frame(width: 38, height: 38)
+                                .background(DeckTheme.cream.opacity(0.11))
+                                .overlay {
+                                    Circle().strokeBorder(DeckTheme.cardBorder, lineWidth: 0.7)
+                                }
+                                .clipShape(Circle())
                         }
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 18)
                     }
-                    .padding(.horizontal, 24)
-
-                    HStack(spacing: 42) {
-                        Button { player.previousTrack() } label: {
-                            Image(systemName: "backward.fill")
-                                .font(.title)
-                        }
-
-                        Button { player.togglePlayPause() } label: {
-                            Image(systemName: player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                                .font(.system(size: 68))
-                        }
-
-                        Button { player.nextTrack() } label: {
-                            Image(systemName: "forward.fill")
-                                .font(.title)
-                        }
-                    }
-                    .foregroundStyle(.primary)
-
-                    Button {
-                        player.dealNewShuffleAndPlay()
-                    } label: {
-                        Label("New Full Shuffle Deck", systemImage: "shuffle")
-                            .font(.headline)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .padding(.horizontal, 24)
                 } else {
-                    ContentUnavailableView(
-                        "No Audio Files Yet",
-                        systemImage: "waveform.circle",
-                        description: Text("Import any MP3, FLAC, M4A, WAV, OGG, Opus, WMA, or video-audio files from your iPhone.")
-                    )
-                    Button {
-                        showImporter = true
-                    } label: {
-                        Label("Import Audio Files", systemImage: "plus.circle.fill")
-                            .font(.headline)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
-            }
-            .padding(.vertical)
-            .navigationTitle("DeckPlay")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showImporter = true
-                    } label: {
-                        Image(systemName: "plus")
-                    }
-                }
-            }
-        }
-    }
+                    VStack(spacing: 20) {
+                        DeckCardPlaceholder()
+                            .frame(width: 150, height: 150)
+                            .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+                            .shadow(color: .black.opacity(0.4), radius: 18, y: 8)
 
-    private func artworkView(for track: Track) -> some View {
-        Group {
-            if let img = player.artworkMap[track.id] {
-                Image(uiImage: img)
-                    .resizable()
-                    .scaledToFill()
-            } else {
-                ZStack {
-                    LinearGradient(
-                        colors: [.indigo.opacity(0.85), .purple.opacity(0.75)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                    Image(systemName: "music.note")
-                        .font(.system(size: 72, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.9))
+                        VStack(spacing: 6) {
+                            Text("Your Deck Is Empty")
+                                .font(.title2.bold())
+                                .foregroundStyle(DeckTheme.cream)
+                            Text("Import MP3, FLAC, M4A, WAV, OGG, Opus, WMA, or video-audio files from Files, or browse YouTube online.")
+                                .font(.subheadline)
+                                .foregroundStyle(DeckTheme.creamMuted)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 36)
+                        }
+
+                        Button {
+                            showImporter = true
+                        } label: {
+                            Label("Import Audio Files", systemImage: "plus.circle.fill")
+                                .font(.headline)
+                                .foregroundStyle(DeckTheme.cream)
+                                .padding(.horizontal, 22)
+                                .padding(.vertical, 12)
+                                .background(DeckTheme.crimson)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
             }
         }
-        .frame(width: 240, height: 240)
-        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .shadow(radius: 10, y: 6)
     }
 
     // MARK: - Library Tab
@@ -204,37 +359,87 @@ struct ContentView: View {
     private var libraryTab: some View {
         NavigationStack {
             List {
+                if player.isFetchingCovers && player.pendingCoverCount > 0 {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                            .tint(DeckTheme.crimsonSoft)
+                            .scaleEffect(0.85)
+                        Text("Fetching album covers (\(player.pendingCoverCount) left)…")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(DeckTheme.creamMuted)
+                        Spacer()
+                    }
+                    .listRowBackground(DeckTheme.navySurface.opacity(0.65))
+                    .listRowSeparator(.hidden)
+                }
+
                 if filteredTracks.isEmpty {
                     ContentUnavailableView(
                         "Library Empty",
                         systemImage: "folder.badge.plus",
-                        description: Text("Tap + to import files, or copy them into On My iPhone → DeckPlay → Music and tap Rescan.")
+                        description: Text("Tap + to import files, tap the link icon to download a direct audio URL, or copy files into On My iPhone → DeckPlay → Music.")
                     )
+                    .foregroundStyle(DeckTheme.creamMuted)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
                 } else {
                     ForEach(filteredTracks) { track in
+                        let isCurrent = player.currentTrack?.id == track.id
                         Button {
                             player.playTrackFromLibrary(track)
                         } label: {
                             HStack(spacing: 12) {
-                                Image(systemName: player.currentTrack?.id == track.id ? "speaker.wave.2.fill" : "music.note")
-                                    .foregroundStyle(player.currentTrack?.id == track.id ? .indigo : .secondary)
-                                    .frame(width: 24)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(track.title)
-                                        .font(.body)
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                    Text(track.artist)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
+                                ZStack {
+                                    TrackArtworkView(
+                                        image: player.artworkMap[track.id],
+                                        cornerRadius: 10
+                                    )
+                                    .frame(width: 50, height: 50)
+
+                                    if isCurrent {
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(Color.black.opacity(0.45))
+                                            .frame(width: 50, height: 50)
+                                        EqualizerBarsView(isPlaying: player.isPlaying)
+                                    }
                                 }
-                                Spacer()
-                                Text(track.fileExtension)
-                                    .font(.caption2.bold())
-                                    .foregroundStyle(.secondary)
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(track.title)
+                                        .font(.body.weight(isCurrent ? .semibold : .regular))
+                                        .foregroundStyle(isCurrent ? DeckTheme.crimsonSoft : DeckTheme.cream)
+                                        .lineLimit(1)
+
+                                    HStack(spacing: 6) {
+                                        Text(track.artist)
+                                            .font(.caption)
+                                            .foregroundStyle(DeckTheme.creamMuted)
+                                            .lineLimit(1)
+
+                                        Text(track.fileExtension)
+                                            .font(.system(size: 9, weight: .bold))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1.5)
+                                            .background(DeckTheme.navyElevated)
+                                            .foregroundStyle(DeckTheme.creamMuted)
+                                            .clipShape(Capsule())
+                                    }
+                                }
+
+                                Spacer(minLength: 6)
+
+                                if let dur = player.durationMap[track.id], dur > 0 {
+                                    Text(formatTrackTime(dur))
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(DeckTheme.creamMuted)
+                                }
                             }
+                            .padding(.vertical, 2)
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .listRowBackground(isCurrent ? DeckTheme.navySurface.opacity(0.75) : Color.clear)
+                        .listRowSeparatorTint(DeckTheme.cream.opacity(0.08))
                     }
                     .onDelete { offsets in
                         let toDelete = offsets.map { filteredTracks[$0] }
@@ -242,22 +447,63 @@ struct ContentView: View {
                     }
                 }
             }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(DeckTheme.navyBg.ignoresSafeArea())
             .searchable(text: $searchText, prompt: "Search title, artist, format")
             .navigationTitle("Library (\(player.tracks.count))")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        player.scanLibrary()
+                    Menu {
+                        Section("Sort By") {
+                            ForEach(LibrarySortOption.allCases, id: \.self) { option in
+                                Button {
+                                    sortOption = option
+                                } label: {
+                                    if sortOption == option {
+                                        Label(option.rawValue, systemImage: "checkmark")
+                                    } else {
+                                        Text(option.rawValue)
+                                    }
+                                }
+                            }
+                        }
+
+                        Section {
+                            Button {
+                                player.scanLibrary()
+                            } label: {
+                                Label("Rescan Library", systemImage: "arrow.clockwise")
+                            }
+                            Button {
+                                player.retryMissingCovers()
+                            } label: {
+                                Label("Fetch Missing Covers", systemImage: "photo.on.rectangle.angled")
+                            }
+                        }
                     } label: {
-                        Image(systemName: "arrow.clockwise")
+                        Image(systemName: "ellipsis.circle")
+                            .foregroundStyle(DeckTheme.cream)
                     }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        showURLImporter = true
+                    } label: {
+                        Image(systemName: "link.badge.plus")
+                            .foregroundStyle(DeckTheme.cream)
+                    }
                     Button {
                         showImporter = true
                     } label: {
                         Image(systemName: "plus")
+                            .foregroundStyle(DeckTheme.crimsonSoft)
                     }
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                MiniPlayerBar {
+                    selectedTab = 0
                 }
             }
         }
@@ -266,88 +512,353 @@ struct ContentView: View {
     // MARK: - Queue Tab
 
     private var queueTab: some View {
-        NavigationStack {
+        let total = max(player.shuffleQueue.count, 1)
+        let dealt = min(player.currentIndex + (player.currentTrack == nil ? 0 : 1), player.shuffleQueue.count)
+        let ratio = player.shuffleQueue.isEmpty ? 0 : Double(dealt) / Double(total)
+
+        return NavigationStack {
             List {
-                if let current = player.currentTrack {
-                    Section("Now Playing") {
-                        queueRow(current, badge: "NOW")
+                // Playing-card deck progress summary card
+                if !player.shuffleQueue.isEmpty {
+                    Section {
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("CURRENT SHUFFLE CYCLE")
+                                        .font(.caption2.weight(.bold))
+                                        .tracking(1.4)
+                                        .foregroundStyle(DeckTheme.crimsonSoft)
+                                    Text("\(dealt) of \(player.shuffleQueue.count) cards dealt")
+                                        .font(.headline)
+                                        .foregroundStyle(DeckTheme.cream)
+                                }
+                                Spacer()
+                                Image(systemName: "suit.spade.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(DeckTheme.cream.opacity(0.35))
+                            }
+
+                            GeometryReader { geo in
+                                ZStack(alignment: .leading) {
+                                    Capsule()
+                                        .fill(DeckTheme.cream.opacity(0.14))
+                                    Capsule()
+                                        .fill(
+                                            LinearGradient(
+                                                colors: [DeckTheme.crimson, DeckTheme.crimsonSoft],
+                                                startPoint: .leading,
+                                                endPoint: .trailing
+                                            )
+                                        )
+                                        .frame(width: max(0, geo.size.width * ratio))
+                                }
+                            }
+                            .frame(height: 6)
+
+                            HStack(spacing: 10) {
+                                Button {
+                                    player.dealNewShuffleAndPlay()
+                                } label: {
+                                    Label("New Deck", systemImage: "shuffle")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(DeckTheme.cream)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 8)
+                                        .background(DeckTheme.crimson)
+                                        .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    player.reshuffleRemaining()
+                                } label: {
+                                    Label("Reshuffle Left", systemImage: "arrow.triangle.2.circlepath")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(DeckTheme.cream)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 8)
+                                        .background(DeckTheme.navyElevated)
+                                        .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(14)
+                        .background(DeckTheme.navySurface)
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .strokeBorder(DeckTheme.cardBorderStrong, lineWidth: 0.8)
+                        }
                     }
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 8, trailing: 16))
+                    .listRowSeparator(.hidden)
                 }
 
-                Section("Up Next — Unplayed in This Cycle (\(player.upNextTracks.count))") {
+                if let current = player.currentTrack {
+                    Section {
+                        queueRow(current, badge: "NOW", isCurrent: true)
+                    } header: {
+                        Text("Now Playing")
+                            .foregroundStyle(DeckTheme.creamMuted)
+                    }
+                    .listRowBackground(DeckTheme.navySurface.opacity(0.85))
+                    .listRowSeparatorTint(DeckTheme.cream.opacity(0.08))
+                }
+
+                Section {
                     if player.upNextTracks.isEmpty {
                         Text("Deck complete! Next track deals a brand-new cycle.")
-                            .foregroundStyle(.secondary)
+                            .font(.subheadline)
+                            .foregroundStyle(DeckTheme.creamMuted)
                     } else {
                         ForEach(Array(player.upNextTracks.enumerated()), id: \.element.id) { index, track in
                             Button {
                                 player.jumpToQueueTrack(track)
                             } label: {
-                                queueRow(track, badge: "#\(index + 1)")
+                                queueRow(track, badge: "#\(index + 1)", isCurrent: false)
                             }
+                            .buttonStyle(.plain)
                         }
                     }
+                } header: {
+                    Text("Up Next (\(player.upNextTracks.count))")
+                        .foregroundStyle(DeckTheme.creamMuted)
                 }
+                .listRowBackground(DeckTheme.navySurface.opacity(0.45))
+                .listRowSeparatorTint(DeckTheme.cream.opacity(0.08))
 
                 if !player.playedTracks.isEmpty {
-                    Section("Already Played This Cycle (\(player.playedTracks.count))") {
+                    Section {
                         ForEach(player.playedTracks) { track in
                             Button {
                                 player.jumpToQueueTrack(track)
                             } label: {
-                                queueRow(track, badge: "DONE")
-                                    .opacity(0.6)
+                                queueRow(track, badge: "DONE", isCurrent: false)
+                                    .opacity(0.55)
                             }
+                            .buttonStyle(.plain)
                         }
+                    } header: {
+                        Text("Already Played (\(player.playedTracks.count))")
+                            .foregroundStyle(DeckTheme.creamMuted)
                     }
+                    .listRowBackground(Color.clear)
+                    .listRowSeparatorTint(DeckTheme.cream.opacity(0.08))
                 }
             }
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .background(DeckTheme.navyBg.ignoresSafeArea())
             .navigationTitle("Deck Queue")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Button {
-                            player.dealNewShuffleAndPlay()
-                        } label: {
-                            Label("New Full Deck (Restart Cycle)", systemImage: "shuffle")
-                        }
-                        Button {
-                            player.reshuffleRemaining()
-                        } label: {
-                            Label("Reshuffle Remaining Only", systemImage: "shuffle.circle")
-                        }
-                    } label: {
-                        Image(systemName: "shuffle")
-                    }
+            .safeAreaInset(edge: .bottom) {
+                MiniPlayerBar {
+                    selectedTab = 0
                 }
             }
         }
     }
 
-    private func queueRow(_ track: Track, badge: String) -> some View {
-        HStack {
+    private func queueRow(_ track: Track, badge: String, isCurrent: Bool) -> some View {
+        HStack(spacing: 10) {
             Text(badge)
                 .font(.caption2.bold().monospacedDigit())
-                .foregroundStyle(.indigo)
-                .frame(width: 38, alignment: .leading)
+                .foregroundStyle(isCurrent ? DeckTheme.crimsonSoft : DeckTheme.creamMuted)
+                .frame(width: 34, alignment: .leading)
+
+            TrackArtworkView(
+                image: player.artworkMap[track.id],
+                cornerRadius: 8
+            )
+            .frame(width: 40, height: 40)
+
             VStack(alignment: .leading, spacing: 2) {
                 Text(track.title)
-                    .font(.body)
-                    .foregroundStyle(.primary)
+                    .font(.body.weight(isCurrent ? .semibold : .regular))
+                    .foregroundStyle(isCurrent ? DeckTheme.crimsonSoft : DeckTheme.cream)
                     .lineLimit(1)
-                Text("\(track.artist) • \(track.fileExtension)")
+                Text(track.artist)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DeckTheme.creamMuted)
                     .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            if isCurrent {
+                EqualizerBarsView(isPlaying: player.isPlaying)
+            } else if let dur = player.durationMap[track.id], dur > 0 {
+                Text(formatTrackTime(dur))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(DeckTheme.creamMuted)
+            }
+        }
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+    }
+}
+
+// MARK: - Direct Audio URL Downloader
+
+private struct AudioURLImportSheet: View {
+    @EnvironmentObject private var player: AudioPlayerManager
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var urlText = ""
+    @State private var isDownloading = false
+    @State private var errorMessage: String?
+
+    private let mimeToExtension: [String: String] = [
+        "audio/mpeg": "mp3",
+        "audio/mp3": "mp3",
+        "audio/mp4": "m4a",
+        "audio/x-m4a": "m4a",
+        "audio/aac": "aac",
+        "audio/flac": "flac",
+        "audio/x-flac": "flac",
+        "audio/wav": "wav",
+        "audio/x-wav": "wav",
+        "audio/ogg": "ogg",
+        "audio/opus": "opus",
+        "audio/webm": "webm",
+        "audio/x-ms-wma": "wma"
+    ]
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("https://example.com/track.mp3", text: $urlText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                } header: {
+                    Text("Direct Audio File URL")
+                } footer: {
+                    Text("Paste a direct link to an audio file you own or have permission to download (.mp3, .m4a, .flac, .wav, .ogg, .opus, etc.). YouTube page links can't be downloaded—use the YouTube tab to stream them online.")
+                }
+
+                if let errorMessage {
+                    Section {
+                        Text(errorMessage)
+                            .font(.footnote)
+                            .foregroundStyle(DeckTheme.crimsonSoft)
+                    }
+                }
+
+                Section {
+                    Button {
+                        Task { await downloadAudio() }
+                    } label: {
+                        HStack {
+                            Spacer()
+                            if isDownloading {
+                                ProgressView()
+                                    .tint(DeckTheme.cream)
+                                    .padding(.trailing, 6)
+                                Text("Downloading...")
+                            } else {
+                                Text("Download to Offline Library")
+                                    .fontWeight(.semibold)
+                            }
+                            Spacer()
+                        }
+                        .foregroundStyle(DeckTheme.cream)
+                    }
+                    .listRowBackground(DeckTheme.crimson)
+                    .disabled(isDownloading || urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(DeckTheme.navyBg.ignoresSafeArea())
+            .navigationTitle("Download Audio URL")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cancel") { dismiss() }
+                        .disabled(isDownloading)
+                }
             }
         }
     }
 
-    private func formatTime(_ seconds: Double) -> String {
-        guard seconds.isFinite && seconds >= 0 else { return "0:00" }
-        let total = Int(seconds)
-        let mins = total / 60
-        let secs = total % 60
-        return String(format: "%d:%02d", mins, secs)
+    private func downloadAudio() async {
+        errorMessage = nil
+        let trimmed = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              let host = url.host?.lowercased() else {
+            errorMessage = "Enter a valid http:// or https:// audio file URL."
+            return
+        }
+
+        if host.contains("youtube.com") || host.contains("youtu.be") {
+            errorMessage = "YouTube links cannot be downloaded into offline files. Open them in the YouTube tab to stream online."
+            return
+        }
+
+        isDownloading = true
+        defer { isDownloading = false }
+
+        do {
+            let (tempURL, response) = try await URLSession.shared.download(from: url)
+
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                errorMessage = "Download failed (HTTP \(http.statusCode))."
+                return
+            }
+
+            let mime = response.mimeType?.lowercased() ?? ""
+            if mime.hasPrefix("text/html") || mime.hasPrefix("text/plain") || mime.contains("json") || mime.contains("xml") {
+                errorMessage = "This link returned a web page, not an audio file."
+                return
+            }
+
+            let suggested = response.suggestedFilename ?? url.lastPathComponent
+            var fileName = suggested.isEmpty ? "downloaded_track" : suggested
+            var ext = (fileName as NSString).pathExtension.lowercased()
+
+            if ext.isEmpty || !Track.supportedExtensions.contains(ext) {
+                if let mappedExt = mimeToExtension[mime] {
+                    let base = (fileName as NSString).deletingPathExtension
+                    fileName = "\(base.isEmpty ? "downloaded_track" : base).\(mappedExt)"
+                    ext = mappedExt
+                } else {
+                    errorMessage = "Unsupported file type. Paste a direct audio link (.mp3, .m4a, .flac, .wav, .ogg, .opus)."
+                    return
+                }
+            }
+
+            let destURL = uniqueDestinationURL(for: fileName, in: Track.musicDirectoryURL)
+            try FileManager.default.moveItem(at: tempURL, to: destURL)
+            let savedName = destURL.lastPathComponent
+
+            await MainActor.run {
+                player.scanLibrary()
+                player.statusMessage = "Downloaded \"\(savedName)\" to your offline library."
+                dismiss()
+            }
+        } catch {
+            errorMessage = "Download failed: \(error.localizedDescription)"
+        }
+    }
+
+    private func uniqueDestinationURL(for fileName: String, in directory: URL) -> URL {
+        let fm = FileManager.default
+        var candidate = directory.appendingPathComponent(fileName)
+        guard fm.fileExists(atPath: candidate.path) else { return candidate }
+
+        let base = (fileName as NSString).deletingPathExtension
+        let ext = (fileName as NSString).pathExtension
+        var counter = 1
+
+        while fm.fileExists(atPath: candidate.path) {
+            let numbered = ext.isEmpty ? "\(base) (\(counter))" : "\(base) (\(counter)).\(ext)"
+            candidate = directory.appendingPathComponent(numbered)
+            counter += 1
+        }
+        return candidate
     }
 }
