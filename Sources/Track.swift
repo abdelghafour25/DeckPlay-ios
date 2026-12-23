@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 struct Track: Identifiable, Codable, Equatable {
     /// Filename relative to Documents/Music so Sideloadly refreshes never break paths.
@@ -22,6 +23,8 @@ struct Track: Identifiable, Codable, Equatable {
         "m2ts", "mts", "vob", "ogv", "mpg", "mpeg", "divx"
     ]
 
+    static let imageExtensions: [String] = ["jpg", "jpeg", "png"]
+
     static func isSupportedMediaFile(_ url: URL) -> Bool {
         let ext = url.pathExtension.lowercased()
         return !ext.isEmpty && supportedExtensions.contains(ext)
@@ -40,13 +43,96 @@ struct Track: Identifiable, Codable, Equatable {
         return musicDir
     }
 
+    static var coversDirectoryURL: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let coversDir = docs.appendingPathComponent("Covers", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: coversDir.path) {
+            try? FileManager.default.createDirectory(at: coversDir, withIntermediateDirectories: true)
+        }
+        return coversDir
+    }
+
+    /// Stable, filesystem-safe cache filename for a track's offline cover art.
+    static func coverFileURL(for trackID: String) -> URL {
+        let hash = SHA256.hash(data: Data(trackID.utf8))
+            .compactMap { String(format: "%02x", $0) }
+            .joined()
+        return coversDirectoryURL.appendingPathComponent("\(hash).jpg")
+    }
+
+    /// Checks for a sidecar cover image saved right next to the audio file in Documents/Music.
+    static func sidecarCoverURL(for trackID: String) -> URL? {
+        let base = (trackID as NSString).deletingPathExtension
+        let fm = FileManager.default
+        for ext in imageExtensions {
+            let candidate = musicDirectoryURL.appendingPathComponent("\(base).\(ext)")
+            if fm.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    /// Cleans download tags and splits "Title - Artist" filenames into separate fields.
+    static func parseDisplayMetadata(from raw: String, defaultArtist: String = "Local Audio") -> (title: String, artist: String) {
+        var working = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Replace underscores with spaces when the name contains no regular spaces.
+        if !working.contains(" ") && working.contains("_") {
+            working = working.replacingOccurrences(of: "_", with: " ")
+        }
+
+        // Remove common download clutter tags in brackets/parentheses.
+        let clutterPattern = #"(?i)\s*[\(\[]\s*(?:official\s*(?:music\s*)?(?:video|audio|lyric\s*video|lyrics|visualizer|hd|hq)|lyrics?|audio|visualizer|video|hd|hq|4k|explicit|clean|prod\.?[^\)\]]*)\s*[\)\]]"#
+        if let regex = try? NSRegularExpression(pattern: clutterPattern) {
+            let range = NSRange(working.startIndex..., in: working)
+            working = regex.stringByReplacingMatches(in: working, range: range, withTemplate: "")
+        }
+
+        // Strip leading track numbers like "01. " or "2) ".
+        let prefixNumPattern = #"^\s*\d{1,3}[\.\)]\s+"#
+        if let regex = try? NSRegularExpression(pattern: prefixNumPattern) {
+            let range = NSRange(working.startIndex..., in: working)
+            working = regex.stringByReplacingMatches(in: working, range: range, withTemplate: "")
+        }
+
+        working = working
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+
+        let separators = [" - ", " – ", " — "]
+        for sep in separators where working.contains(sep) {
+            var parts = working.components(separatedBy: sep)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+
+            // Drop a leading numeric track prefix like "01 - Title - Artist".
+            if parts.count >= 3,
+               parts[0].count <= 2,
+               parts[0].allSatisfy({ $0.isNumber }) {
+                parts.removeFirst()
+            }
+
+            if parts.count >= 2 {
+                let parsedArtist = parts.removeLast()
+                let parsedTitle = parts.joined(separator: " - ")
+                if !parsedTitle.isEmpty && !parsedArtist.isEmpty {
+                    return (title: parsedTitle, artist: parsedArtist)
+                }
+            }
+        }
+
+        return (title: working.isEmpty ? raw : working, artist: defaultArtist)
+    }
+
     static func fallback(forFileName fileName: String) -> Track {
         let ext = (fileName as NSString).pathExtension.uppercased()
         let base = (fileName as NSString).deletingPathExtension
+        let parsed = parseDisplayMetadata(from: base.isEmpty ? fileName : base)
         return Track(
             id: fileName,
-            title: base.isEmpty ? fileName : base,
-            artist: "Local Audio",
+            title: parsed.title,
+            artist: parsed.artist,
             fileExtension: ext.isEmpty ? "FILE" : ext
         )
     }
