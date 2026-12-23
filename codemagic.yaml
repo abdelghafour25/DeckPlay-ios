@@ -1,0 +1,46 @@
+workflows:
+  deckplay-ipa:
+    name: Build DeckPlay IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: 26.6
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: 'main'
+          include: true
+      cancel_previous_builds: true
+    scripts:
+      - name: Install XcodeGen
+        script: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+      - name: Generate Xcode project
+        script: |
+          xcodegen generate
+      - name: Build unsigned iOS app
+        script: |
+          xcodebuild \
+            -project DeckPlay.xcodeproj \
+            -scheme DeckPlay \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_IDENTITY="" \
+            STRIP_INSTALLED_PRODUCT=NO \
+            ENABLE_BITCODE=NO \
+            build
+      - name: Package IPA
+        script: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/DeckPlay.app Payload/
+          zip -r9 DeckPlay.ipa Payload
+          ls -lh DeckPlay.ipa
+    artifacts:
+      - DeckPlay.ipa
