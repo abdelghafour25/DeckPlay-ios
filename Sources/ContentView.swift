@@ -70,19 +70,9 @@ struct ContentView: View {
                 }
                 .tag(2)
 
-            YouTubeTabView()
-                .tabItem {
-                    Label("YouTube", systemImage: "play.rectangle.fill")
-                }
-                .tag(3)
         }
         .preferredColorScheme(.dark)
         .tint(DeckTheme.crimson)
-        .onChange(of: selectedTab) { _, newTab in
-            if newTab == 3 && player.isPlaying {
-                player.pause()
-            }
-        }
         .fileImporter(
             isPresented: $showImporter,
             allowedContentTypes: [.item],
